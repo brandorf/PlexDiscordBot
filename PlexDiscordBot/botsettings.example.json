@@ -1,0 +1,9 @@
+{
+  "DiscordToken": "replace-with-discord-bot-token",
+  "DiscordGuildId": null,
+  "PlexBaseUrl": "http://your-plex-server:32400",
+  "PlexToken": "replace-with-plex-token",
+  "PlexMusicSectionId": null,
+  "CommandPrefix": "?",
+  "FfmpegPath": "ffmpeg"
+}

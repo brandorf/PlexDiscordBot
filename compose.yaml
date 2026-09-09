@@ -1,0 +1,12 @@
+services:
+  plex-discord-bot:
+    build: .
+    restart: unless-stopped
+    environment:
+      DiscordToken: ${DISCORD_TOKEN}
+      DiscordGuildId: ${DISCORD_GUILD_ID:-}
+      PlexBaseUrl: ${PLEX_BASE_URL}
+      PlexToken: ${PLEX_TOKEN}
+      PlexMusicSectionId: ${PLEX_MUSIC_SECTION_ID:-}
+      CommandPrefix: "${COMMAND_PREFIX:-?}"
+      FfmpegPath: ffmpeg
