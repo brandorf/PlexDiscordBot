@@ -1,11 +1,40 @@
-FROM mcr.microsoft.com/dotnet/runtime:8.0-bookworm-slim AS base
+# Discord requires the DAVE (end-to-end encryption) voice protocol. Without the
+# native libdave library the voice gateway closes every connection with 4017.
+FROM debian:bookworm-slim AS libdave
+ARG LIBDAVE_VERSION=v1.2.0
+ARG TARGETARCH
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg libopus0 libsodium23 ca-certificates \
+    && apt-get install -y --no-install-recommends curl unzip ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+        amd64) asset=libdave-Linux-X64-boringssl.zip ;; \
+        arm64) asset=libdave-Linux-ARM64-boringssl.zip ;; \
+        *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/libdave.zip \
+        "https://github.com/discord/libdave/releases/download/${LIBDAVE_VERSION}/cpp/${asset}"; \
+    unzip -j /tmp/libdave.zip 'lib/libdave.so' -d /libdave; \
+    rm /tmp/libdave.zip
+
+FROM mcr.microsoft.com/dotnet/runtime:8.0-noble AS base
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg libopus-dev libsodium-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+# libdave is installed in the base stage (not the final stage) so that Visual
+# Studio's "Fast Mode" debug container, which builds only this stage and
+# bind-mounts the build output over /app, also gets the library.
+COPY --from=libdave /libdave/libdave.so /usr/local/lib/libdave.so
+# Discord.Net P/Invokes the extensionless name "libdave", so provide both names
+# outside /app; anything placed in /app is hidden by Fast Mode's bind mount.
+RUN chmod 0755 /usr/local/lib/libdave.so \
+    && ln -s /usr/local/lib/libdave.so /usr/local/lib/libdave \
+    && ldconfig
+ENV LD_LIBRARY_PATH=/usr/local/lib
 WORKDIR /app
 USER $APP_UID
 
-FROM mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim AS build
+FROM mcr.microsoft.com/dotnet/sdk:8.0-noble AS build
 ARG BUILD_CONFIGURATION=Release
 WORKDIR /src
 COPY PlexDiscordBot/PlexDiscordBot.csproj PlexDiscordBot/

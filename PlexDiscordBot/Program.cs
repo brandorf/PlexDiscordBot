@@ -38,7 +38,11 @@ builder.Services.AddSingleton(new DiscordSocketClient(new DiscordSocketConfig
         | GatewayIntents.GuildVoiceStates
         | GatewayIntents.GuildMessages
         | GatewayIntents.MessageContent,
-    LogGatewayIntentWarnings = false
+    ConnectionTimeout = 30_000,
+    LogGatewayIntentWarnings = false,
+    // Discord requires the DAVE end-to-end encryption protocol for voice; the
+    // native libdave library is shipped alongside the app by the Dockerfile.
+    EnableVoiceDaveEncryption = true
 }));
 builder.Services.AddHttpClient<PlexClient>((services, client) =>
 {

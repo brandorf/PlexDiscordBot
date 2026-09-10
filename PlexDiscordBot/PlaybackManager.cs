@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using Discord;
 using Discord.Audio;
+using Discord.WebSocket;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -262,7 +263,9 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
         private async Task EnsureConnectedAsync(IVoiceChannel voiceChannel)
         {
-            if (_audioClient is not null && _voiceChannelId == voiceChannel.Id)
+            if (_audioClient is not null
+                && _voiceChannelId == voiceChannel.Id
+                && _audioClient.ConnectionState == ConnectionState.Connected)
             {
                 return;
             }
@@ -270,10 +273,42 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             if (_audioClient is not null)
             {
                 await _audioClient.StopAsync();
+                _audioClient.Dispose();
+                _audioClient = null;
+                _voiceChannelId = null;
             }
 
-            _audioClient = await voiceChannel.ConnectAsync(selfDeaf: true);
-            _voiceChannelId = voiceChannel.Id;
+            for (var attempt = 1; attempt <= 3; attempt++)
+            {
+                try
+                {
+                    _audioClient = await voiceChannel.ConnectAsync(selfDeaf: true);
+                    _voiceChannelId = voiceChannel.Id;
+                    return;
+                }
+                catch (TimeoutException exception) when (attempt < 3)
+                {
+                    _logger.LogWarning(
+                        exception,
+                        "Discord voice connection to {ChannelName} timed out on attempt {Attempt}; resetting the voice session",
+                        voiceChannel.Name,
+                        attempt);
+
+                    if (voiceChannel is SocketVoiceChannel socketVoiceChannel)
+                    {
+                        try
+                        {
+                            await socketVoiceChannel.DisconnectAsync();
+                        }
+                        catch (Exception disconnectException)
+                        {
+                            _logger.LogDebug(disconnectException, "Could not reset the failed Discord voice session");
+                        }
+                    }
+
+                    await Task.Delay(TimeSpan.FromSeconds(attempt * 2), _lifetime.Token);
+                }
+            }
         }
 
         private async Task PlayTrackAsync(PlexTrack track, CancellationToken cancellationToken)
