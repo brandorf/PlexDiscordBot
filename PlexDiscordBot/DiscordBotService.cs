@@ -167,13 +167,19 @@ internal sealed class DiscordBotService(
         }
     }
 
-    private async Task OnReadyAsync()
+    private Task OnReadyAsync()
     {
         if (Interlocked.Exchange(ref _commandsRegistered, 1) != 0)
         {
-            return;
+            return Task.CompletedTask;
         }
 
+        _ = RegisterCommandsAsync();
+        return Task.CompletedTask;
+    }
+
+    private async Task RegisterCommandsAsync()
+    {
         try
         {
             var commands = BuildCommands();
@@ -399,6 +405,22 @@ internal sealed class DiscordBotService(
     }
 
     private async Task OnButtonExecutedAsync(SocketMessageComponent component)
+    {
+        try
+        {
+            await HandleButtonExecutedAsync(component);
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Track selection button {CustomId} failed", component.Data.CustomId);
+            if (!component.HasResponded)
+            {
+                await component.RespondAsync("The track selection failed. Check the bot logs for details.", ephemeral: true);
+            }
+        }
+    }
+
+    private async Task HandleButtonExecutedAsync(SocketMessageComponent component)
     {
         var parts = component.Data.CustomId.Split(':');
         if (parts.Length != 3 || parts[0] != "track" || !int.TryParse(parts[2], out var index))

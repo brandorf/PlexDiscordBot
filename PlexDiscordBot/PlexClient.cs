@@ -27,20 +27,33 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
         var searchPath = string.IsNullOrWhiteSpace(_options.PlexMusicSectionId)
             ? "search"
             : $"library/sections/{Uri.EscapeDataString(_options.PlexMusicSectionId)}/search";
-        var requestUri = $"{searchPath}?type=10&limit=10&query={Uri.EscapeDataString(query)}";
+        var requestUri = $"{searchPath}?type=10&limit=50&query={Uri.EscapeDataString(query)}";
 
-        using var response = await httpClient.GetAsync(requestUri, cancellationToken);
+        using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
+        request.Headers.Add("X-Plex-Container-Start", "0");
+        request.Headers.Add("X-Plex-Container-Size", "50");
+        using var response = await httpClient.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
 
         await using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
         var document = await XDocument.LoadAsync(content, LoadOptions.None, cancellationToken);
-        return document.Descendants("Track")
+        var tracks = document.Descendants("Track")
             .Select(ParseTrack)
             .OfType<PlexTrack>()
             .DistinctBy(track => track.StreamUrl)
+            .Take(50)
+            .ToArray();
+
+        return tracks
+            .Select((track, index) => new
+            {
+                Match = new PlexTrackMatch(track, CalculateConfidence(query, track)),
+                PlexOrder = index
+            })
+            .OrderByDescending(result => result.Match.Confidence)
+            .ThenBy(result => result.PlexOrder)
             .Take(5)
-            .Select(track => new PlexTrackMatch(track, CalculateConfidence(query, track)))
-            .OrderByDescending(match => match.Confidence)
+            .Select(result => result.Match)
             .ToArray();
     }
 
@@ -194,7 +207,6 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
         var normalizedQuery = Normalize(query);
         var normalizedTitle = Normalize(track.Title);
         var normalizedArtist = Normalize(track.Artist);
-        var normalizedAlbum = Normalize(track.Album);
         var combined = $"{normalizedArtist} {normalizedTitle}".Trim();
 
         if (normalizedQuery == combined || normalizedQuery == $"{normalizedTitle} {normalizedArtist}".Trim())
@@ -213,9 +225,32 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
             return 0;
         }
 
-        var searchable = $"{normalizedArtist} {normalizedTitle} {normalizedAlbum}";
-        var matchedWords = queryWords.Count(word => searchable.Split(' ').Contains(word));
-        return matchedWords == queryWords.Length ? 0.93 : (double)matchedWords / queryWords.Length * 0.8;
+        if (normalizedQuery == normalizedArtist)
+        {
+            return 0.92;
+        }
+
+        var searchableWords = combined.Split(
+            ' ',
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet();
+        var matchedWords = queryWords.Count(searchableWords.Contains);
+        var coverage = (double)matchedWords / queryWords.Length;
+        if (queryWords.Length == 1)
+        {
+            return coverage * 0.75;
+        }
+
+        if (coverage == 1)
+        {
+            return 0.93;
+        }
+
+        if (combined.Contains(normalizedQuery, StringComparison.Ordinal))
+        {
+            return 0.9;
+        }
+
+        return coverage * 0.8;
     }
 
     private static string Normalize(string value)
