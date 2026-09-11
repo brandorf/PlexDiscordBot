@@ -7,6 +7,8 @@ namespace PlexDiscordBot;
 internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> options)
 {
     private const int PageSize = 100;
+    private const int MaxSplitWords = 6;
+    private const int MaxSearchRequests = 6;
     private readonly BotOptions _options = options.Value;
     private readonly SemaphoreSlim _playlistCacheLock = new(1, 1);
     private IReadOnlyList<PlexPlaylist>? _playlistCache;
@@ -24,6 +26,52 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
         string query,
         CancellationToken cancellationToken = default)
     {
+        var words = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (words.Length == 0)
+        {
+            return [];
+        }
+
+        // Plex matches the whole query string against a single field, so "pink floyd sorrow"
+        // finds nothing. Try every artist/title split of the query as its own search and let
+        // the scoring below decide which interpretation the user meant.
+        var interpretations = BuildInterpretations(words);
+        var searchTerms = interpretations
+            .Select(interpretation => interpretation.TitleText)
+            .Append(string.Join(' ', words))
+            .Where(term => !string.IsNullOrWhiteSpace(term))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(MaxSearchRequests)
+            .ToArray();
+
+        var pages = await Task.WhenAll(
+            searchTerms.Select(term => SearchRawAsync(term, cancellationToken)));
+
+        var tracks = pages
+            .SelectMany(page => page)
+            .DistinctBy(track => track.StreamUrl)
+            .ToArray();
+
+        return tracks
+            .Select((track, index) => new
+            {
+                Match = new PlexTrackMatch(
+                    track,
+                    interpretations.Max(interpretation => CalculateConfidence(interpretation, track))),
+                PlexOrder = index
+            })
+            .Where(result => result.Match.Confidence > 0)
+            .OrderByDescending(result => result.Match.Confidence)
+            .ThenBy(result => result.PlexOrder)
+            .Take(5)
+            .Select(result => result.Match)
+            .ToArray();
+    }
+
+    private async Task<IReadOnlyList<PlexTrack>> SearchRawAsync(
+        string query,
+        CancellationToken cancellationToken)
+    {
         var searchPath = string.IsNullOrWhiteSpace(_options.PlexMusicSectionId)
             ? "search"
             : $"library/sections/{Uri.EscapeDataString(_options.PlexMusicSectionId)}/search";
@@ -37,25 +85,141 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
 
         await using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
         var document = await XDocument.LoadAsync(content, LoadOptions.None, cancellationToken);
-        var tracks = document.Descendants("Track")
+        return document.Descendants("Track")
             .Select(ParseTrack)
             .OfType<PlexTrack>()
             .DistinctBy(track => track.StreamUrl)
             .Take(50)
             .ToArray();
-
-        return tracks
-            .Select((track, index) => new
-            {
-                Match = new PlexTrackMatch(track, CalculateConfidence(query, track)),
-                PlexOrder = index
-            })
-            .OrderByDescending(result => result.Match.Confidence)
-            .ThenBy(result => result.PlexOrder)
-            .Take(5)
-            .Select(result => result.Match)
-            .ToArray();
     }
+
+    private static IReadOnlyList<QueryInterpretation> BuildInterpretations(string[] words)
+    {
+        var interpretations = new List<QueryInterpretation>
+        {
+            new(null, string.Join(' ', words))
+        };
+
+        if (words.Length is < 2 or > MaxSplitWords)
+        {
+            return interpretations;
+        }
+
+        for (var split = 1; split < words.Length; split++)
+        {
+            var left = string.Join(' ', words.Take(split));
+            var right = string.Join(' ', words.Skip(split));
+
+            // "pink floyd sorrow" (artist first) and "sorrow pink floyd" (title first).
+            interpretations.Add(new QueryInterpretation(left, right));
+            interpretations.Add(new QueryInterpretation(right, left));
+        }
+
+        return interpretations;
+    }
+
+    private static double CalculateConfidence(QueryInterpretation interpretation, PlexTrack track)
+    {
+        var normalizedTitle = Normalize(track.Title);
+        var normalizedArtist = Normalize(track.Artist);
+        var queryTitle = Normalize(interpretation.TitleText);
+
+        if (interpretation.ArtistText is null)
+        {
+            var combined = $"{normalizedArtist} {normalizedTitle}".Trim();
+            if (queryTitle == combined || queryTitle == $"{normalizedTitle} {normalizedArtist}".Trim())
+            {
+                return 1;
+            }
+
+            if (queryTitle == normalizedTitle)
+            {
+                return 0.96;
+            }
+
+            var queryWords = queryTitle.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (queryWords.Length == 0)
+            {
+                return 0;
+            }
+
+            if (queryTitle == normalizedArtist)
+            {
+                return 0.92;
+            }
+
+            var searchableWords = combined.Split(
+                ' ',
+                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet();
+            var matchedWords = queryWords.Count(searchableWords.Contains);
+            var coverage = (double)matchedWords / queryWords.Length;
+            if (queryWords.Length == 1)
+            {
+                return coverage * 0.75;
+            }
+
+            if (coverage == 1)
+            {
+                return 0.93;
+            }
+
+            if (combined.Contains(queryTitle, StringComparison.Ordinal))
+            {
+                return 0.9;
+            }
+
+            return coverage * 0.8;
+        }
+
+        // Artist and title were supplied separately, so both halves have to line up before
+        // this interpretation is worth anything.
+        var queryArtist = Normalize(interpretation.ArtistText);
+        var artistScore = ScoreField(queryArtist, normalizedArtist);
+        var titleScore = ScoreField(queryTitle, normalizedTitle);
+        if (artistScore == 0 || titleScore == 0)
+        {
+            return 0;
+        }
+
+        if (artistScore == 1 && titleScore == 1)
+        {
+            return 1;
+        }
+
+        return 0.6 + (0.35 * artistScore * titleScore);
+    }
+
+    private static double ScoreField(string query, string value)
+    {
+        if (query.Length == 0 || value.Length == 0)
+        {
+            return 0;
+        }
+
+        if (query == value)
+        {
+            return 1;
+        }
+
+        if (value.Contains(query, StringComparison.Ordinal))
+        {
+            return 0.85;
+        }
+
+        var queryWords = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var valueWords = value
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet();
+        if (queryWords.Length == 0)
+        {
+            return 0;
+        }
+
+        var matched = queryWords.Count(valueWords.Contains);
+        return matched == queryWords.Length ? 0.8 : 0;
+    }
+
+    private sealed record QueryInterpretation(string? ArtistText, string TitleText);
 
     public async Task<IReadOnlyList<PlexPlaylist>> GetAudioPlaylistsAsync(
         CancellationToken cancellationToken = default)
@@ -200,57 +364,6 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
         var separator = string.IsNullOrEmpty(streamUrl.Query) ? "?" : "&";
         var authenticatedUrl = $"{streamUrl}{separator}X-Plex-Token={Uri.EscapeDataString(_options.PlexToken)}";
         return new PlexTrack(title, artist, album, duration, authenticatedUrl);
-    }
-
-    private static double CalculateConfidence(string query, PlexTrack track)
-    {
-        var normalizedQuery = Normalize(query);
-        var normalizedTitle = Normalize(track.Title);
-        var normalizedArtist = Normalize(track.Artist);
-        var combined = $"{normalizedArtist} {normalizedTitle}".Trim();
-
-        if (normalizedQuery == combined || normalizedQuery == $"{normalizedTitle} {normalizedArtist}".Trim())
-        {
-            return 1;
-        }
-
-        if (normalizedQuery == normalizedTitle)
-        {
-            return 0.96;
-        }
-
-        var queryWords = normalizedQuery.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (queryWords.Length == 0)
-        {
-            return 0;
-        }
-
-        if (normalizedQuery == normalizedArtist)
-        {
-            return 0.92;
-        }
-
-        var searchableWords = combined.Split(
-            ' ',
-            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet();
-        var matchedWords = queryWords.Count(searchableWords.Contains);
-        var coverage = (double)matchedWords / queryWords.Length;
-        if (queryWords.Length == 1)
-        {
-            return coverage * 0.75;
-        }
-
-        if (coverage == 1)
-        {
-            return 0.93;
-        }
-
-        if (combined.Contains(normalizedQuery, StringComparison.Ordinal))
-        {
-            return 0.9;
-        }
-
-        return coverage * 0.8;
     }
 
     private static string Normalize(string value)
