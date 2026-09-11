@@ -33,7 +33,7 @@ internal sealed class DiscordBotService(
                     {
                         Discord.LibDave.Binding.LoggingSeverity.Error => LogLevel.Error,
                         Discord.LibDave.Binding.LoggingSeverity.Warning => LogLevel.Warning,
-                        Discord.LibDave.Binding.LoggingSeverity.Info => LogLevel.Information,
+                        Discord.LibDave.Binding.LoggingSeverity.Info => LogLevel.Debug,
                         _ => LogLevel.Trace
                     };
                     if (level < LogLevel.Warning && message.Contains("skipping silence", StringComparison.OrdinalIgnoreCase))
