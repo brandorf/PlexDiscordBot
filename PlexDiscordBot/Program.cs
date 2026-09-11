@@ -21,7 +21,8 @@ var environmentAliases = new Dictionary<string, string?>
     [nameof(BotOptions.PlexToken)] = Environment.GetEnvironmentVariable("PLEX_TOKEN"),
     [nameof(BotOptions.PlexMusicSectionId)] = Environment.GetEnvironmentVariable("PLEX_MUSIC_SECTION_ID"),
     [nameof(BotOptions.CommandPrefix)] = Environment.GetEnvironmentVariable("COMMAND_PREFIX"),
-    [nameof(BotOptions.FfmpegPath)] = Environment.GetEnvironmentVariable("FFMPEG_PATH")
+    [nameof(BotOptions.FfmpegPath)] = Environment.GetEnvironmentVariable("FFMPEG_PATH"),
+    [nameof(BotOptions.IdleDisconnectSeconds)] = Environment.GetEnvironmentVariable("IDLE_DISCONNECT_SECONDS")
 };
 builder.Configuration.AddInMemoryCollection(
     environmentAliases.Where(pair => !string.IsNullOrWhiteSpace(pair.Value)));

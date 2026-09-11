@@ -51,6 +51,13 @@ internal sealed class DiscordBotService(
 
     private Task OnDiscordLogAsync(LogMessage message)
     {
+        // libdave emits a log line for every silence frame it skips, which floods the
+        // console during normal playback. Drop those unless they carry an exception.
+        if (message.Exception is null && IsDaveNoise(message.Message))
+        {
+            return Task.CompletedTask;
+        }
+
         var level = message.Severity switch
         {
             LogSeverity.Critical => LogLevel.Critical,
@@ -63,6 +70,17 @@ internal sealed class DiscordBotService(
         };
         logger.Log(level, message.Exception, "Discord: {Message}", message.Message);
         return Task.CompletedTask;
+    }
+
+    private static bool IsDaveNoise(string? message)
+    {
+        if (string.IsNullOrEmpty(message))
+        {
+            return false;
+        }
+
+        return message.Contains("skipping silence", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Decrypt skipping", StringComparison.OrdinalIgnoreCase);
     }
 
     private Task OnMessageReceivedAsync(SocketMessage socketMessage) =>

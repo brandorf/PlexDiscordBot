@@ -171,6 +171,7 @@ For Docker Compose, copy `.env.example` to `.env` and configure these values:
 | `PLEX_TOKEN` | Yes | Plex authentication token with music-library access |
 | `PLEX_MUSIC_SECTION_ID` | No | Numeric key of the Plex music library |
 | `COMMAND_PREFIX` | No | Prefix for implicit text commands; defaults to `?` |
+| `IDLE_DISCONNECT_SECONDS` | No | Seconds to stay in a voice channel with nothing playing before leaving; defaults to `300`. Set to `0` to stay connected indefinitely |
 
 A complete Docker `.env` file resembles:
 
@@ -180,6 +181,7 @@ A complete Docker `.env` file resembles:
     PLEX_TOKEN=your-plex-token
     PLEX_MUSIC_SECTION_ID=4
     COMMAND_PREFIX=?
+    IDLE_DISCONNECT_SECONDS=300
 
 The live `.env` and `PlexDiscordBot/botsettings.json` files are excluded from Git and the Docker build context. The JSON file is copied into local debug output but is explicitly excluded from publish output.
 

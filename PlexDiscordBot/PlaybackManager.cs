@@ -13,6 +13,11 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 {
     private readonly ConcurrentDictionary<ulong, GuildPlayer> _players = new();
 
+    private TimeSpan? IdleTimeout =>
+        options.Value.IdleDisconnectSeconds > 0
+            ? TimeSpan.FromSeconds(options.Value.IdleDisconnectSeconds)
+            : null;
+
     public QueueResult Enqueue(
         ulong guildId,
         IVoiceChannel voiceChannel,
@@ -22,7 +27,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
     {
         var player = _players.GetOrAdd(
             guildId,
-            _ => new GuildPlayer(options.Value.FfmpegPath, logger));
+            _ => new GuildPlayer(options.Value.FfmpegPath, IdleTimeout, logger));
 
         return player.Enqueue(new QueuedTrack(track, voiceChannel, textChannel, requestedBy));
     }
@@ -41,7 +46,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
         var player = _players.GetOrAdd(
             guildId,
-            _ => new GuildPlayer(options.Value.FfmpegPath, logger));
+            _ => new GuildPlayer(options.Value.FfmpegPath, IdleTimeout, logger));
         var items = tracks
             .Select(track => new QueuedTrack(track, voiceChannel, textChannel, requestedBy))
             .ToArray();
@@ -87,6 +92,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
     private sealed class GuildPlayer : IAsyncDisposable
     {
         private readonly string _ffmpegPath;
+        private readonly TimeSpan? _idleTimeout;
         private readonly ILogger _logger;
         private readonly ConcurrentQueue<QueuedTrack> _queue = new();
         private readonly SemaphoreSlim _queueSignal = new(0);
@@ -100,9 +106,10 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         private QueuedTrack? _current;
         private bool _paused;
 
-        public GuildPlayer(string ffmpegPath, ILogger logger)
+        public GuildPlayer(string ffmpegPath, TimeSpan? idleTimeout, ILogger logger)
         {
             _ffmpegPath = ffmpegPath;
+            _idleTimeout = idleTimeout;
             _logger = logger;
             _worker = Task.Run(PlayQueueAsync);
         }
@@ -211,7 +218,11 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             {
                 while (!_lifetime.IsCancellationRequested)
                 {
-                    await _queueSignal.WaitAsync(_lifetime.Token);
+                    if (!await WaitForNextTrackAsync())
+                    {
+                        continue;
+                    }
+
                     if (!_queue.TryDequeue(out var item))
                     {
                         continue;
@@ -277,6 +288,64 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
             {
+            }
+        }
+
+        /// <summary>
+        ///     Waits for the next queued track, disconnecting from voice if the queue stays empty
+        ///     for longer than the configured idle timeout.
+        /// </summary>
+        /// <returns><see langword="true"/> when a queued track is ready to be dequeued.</returns>
+        private async Task<bool> WaitForNextTrackAsync()
+        {
+            if (_idleTimeout is not { } idleTimeout || _audioClient is null)
+            {
+                await _queueSignal.WaitAsync(_lifetime.Token);
+                return true;
+            }
+
+            if (await _queueSignal.WaitAsync(idleTimeout, _lifetime.Token))
+            {
+                return true;
+            }
+
+            await DisconnectIdleAsync(idleTimeout);
+
+            // The signal was not consumed, so keep waiting for the next track.
+            await _queueSignal.WaitAsync(_lifetime.Token);
+            return true;
+        }
+
+        private async Task DisconnectIdleAsync(TimeSpan idleTimeout)
+        {
+            IAudioClient? audioClient;
+            lock (_stateLock)
+            {
+                audioClient = _audioClient;
+                _audioClient = null;
+                _voiceChannelId = null;
+            }
+
+            if (audioClient is null)
+            {
+                return;
+            }
+
+            _logger.LogInformation(
+                "Leaving the voice channel after {IdleSeconds} seconds with nothing playing",
+                (int)idleTimeout.TotalSeconds);
+
+            try
+            {
+                await audioClient.StopAsync();
+            }
+            catch (Exception exception)
+            {
+                _logger.LogDebug(exception, "Failed to cleanly stop the idle voice connection");
+            }
+            finally
+            {
+                audioClient.Dispose();
             }
         }
 

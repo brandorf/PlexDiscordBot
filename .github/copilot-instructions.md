@@ -27,10 +27,18 @@ Root cause ([discord-net/Discord.Net#3281](https://github.com/discord-net/Discor
 
 The patch adds the current user to the set passed to `ProcessProposals` and `ProcessWelcome`. Source lives at `D:\LocalGit\Discord.Net` (branch `dev`).
 
+A second, unrelated upstream bug is patched in the same packages. Discord sends `VOICE_SERVER_UPDATE` with a **null endpoint** when it is reallocating the voice server, and the client is expected to wait for a follow-up event carrying the real endpoint. Discord.Net passed it straight through, so `AudioClient` built `wss://?v=8` and threw `UriFormatException: Invalid URI: The hostname could not be parsed`, which surfaced to us as a voice connect `TimeoutException`. The guard lives in `DiscordSocketClient.EventHandling.cs` (`VOICE_SERVER_UPDATE` case), with a defensive check in `AudioClient.OnConnectingAsync`.
+
 Rebuild after changing that source:
 
 ```
 dotnet pack <project> -c Release --version-suffix davefix -o <repo>/PlexDiscordBot/local-packages
+```
+
+Because the version string does not change between rebuilds, clear the cached copies or the old assemblies will be restored:
+
+```
+Remove-Item "$env:USERPROFILE\.nuget\packages\discord.net*\3.20.1-davefix" -Recurse -Force
 ```
 
 The `Discord.Net` metapackage is built from a nuspec; substitute `$suffix$` manually, since `-p:NuspecProperties` did not apply reliably from pwsh.
