@@ -247,6 +247,10 @@ Native slash commands remain available, using Discord's required named-option sy
 
 When Plex returns one unique high-confidence result, it is queued immediately. For an ambiguous search, the bot displays up to five choices as numbered buttons. Only the user who started the search can select a result, and the choices expire after two minutes.
 
+Artist and title can appear in either order, for example `?play pink floyd sorrow` or `?play sorrow pink floyd`. Searches support up to 16 words, try all artist/title boundaries, and paginate candidate results. At most two searches run at once, with a 30-second total deadline per request. A timeout or a server that repeats pages fails the search rather than auto-playing from incomplete results. Multiple recordings may still require selection. You must remain in voice; selection buttons require the channel where the search completed.
+
+Long responses are shortened to Discord's 2,000-character limit and marked `[truncated]`.
+
 ### Play Plex playlists
 
 Playlists come from the Plex account associated with `PLEX_TOKEN`. The bot preserves the playlist's Plex order unless shuffle is enabled.
@@ -303,9 +307,11 @@ Every playback command also has a message-command form using the configured pref
 
 If Discord privacy settings prevent direct messages, `?help` reports that it could not deliver the DM.
 
+Cleanup inspects the latest 500 messages and recognizes only this bot's command names. Another bot using the same prefix and command names cannot be distinguished. Playback controls and cleanup remain available to all server members; no new moderator-only policy is imposed.
+
 ## Run locally
 
-Install FFmpeg and ensure `ffmpeg` is on `PATH`. Fill in `PlexDiscordBot/botsettings.json`, then run:
+Install FFmpeg and ensure `ffmpeg` is on `PATH` (or set `FFMPEG_PATH`). Native voice playback also requires libdave, Opus, and libsodium matching your OS and architecture, available through the native library search path. DAVE must remain enabled. Docker is recommended because the image installs these dependencies. Copy `PlexDiscordBot/botsettings.example.json` to `PlexDiscordBot/botsettings.json`, fill it in, then run:
 
     dotnet run --project PlexDiscordBot
 
@@ -317,6 +323,10 @@ Environment variables can override individual JSON settings. On PowerShell, an e
     $env:PLEX_TOKEN = "your-plex-token"
     $env:PLEX_MUSIC_SECTION_ID = "4"
     dotnet run --project PlexDiscordBot
+
+## Regression tests
+
+Run `dotnet test PlexDiscordBot.sln`. Tests use simulated Plex HTTP responses and mocked Discord connections; they do not require tokens, native voice libraries, or a running Plex server. Live voice playback, native logging, and server-specific search pagination still require a deployment smoke test.
 
 ## Troubleshooting
 

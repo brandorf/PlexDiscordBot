@@ -20,11 +20,12 @@ internal sealed class BotOptions
     [Required, MinLength(1), MaxLength(3)]
     public string CommandPrefix { get; init; } = "?";
 
+    [Required]
     public string FfmpegPath { get; init; } = "ffmpeg";
 
     /// <summary>
     ///     How long the bot stays in a voice channel with nothing playing and an empty queue
-    ///     before disconnecting. Set to zero or a negative value to stay connected indefinitely.
+    ///     before disconnecting. Set to zero or -1 to stay connected indefinitely.
     /// </summary>
     [Range(-1, 86_400)]
     public int IdleDisconnectSeconds { get; init; } = 300;

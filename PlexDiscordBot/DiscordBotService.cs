@@ -17,9 +17,41 @@ internal sealed class DiscordBotService(
     private readonly BotOptions _options = options.Value;
     private readonly ConcurrentDictionary<string, PendingTrackSelection> _pendingSelections = new();
     private int _commandsRegistered;
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly object _handlersLock = new();
+    private readonly HashSet<Task> _handlers = new();
 
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
+        if (Discord.LibDave.Dave.CheckAvailability())
+        {
+            Discord.LibDave.Dave.SetLogSink((severity, file, line, message) =>
+            {
+                try
+                {
+                    var level = severity switch
+                    {
+                        Discord.LibDave.Binding.LoggingSeverity.Error => LogLevel.Error,
+                        Discord.LibDave.Binding.LoggingSeverity.Warning => LogLevel.Warning,
+                        Discord.LibDave.Binding.LoggingSeverity.Info => LogLevel.Information,
+                        _ => LogLevel.Trace
+                    };
+                    if (level < LogLevel.Warning && message.Contains("skipping silence", StringComparison.OrdinalIgnoreCase))
+                    {
+                        level = LogLevel.Trace;
+                    }
+                    logger.Log(level, "libdave {File}:{Line}: {Message}", file, line, message);
+                }
+                catch
+                {
+                    // Exceptions must never cross the native callback boundary.
+                }
+            });
+        }
+        else
+        {
+            logger.LogWarning("Native libdave is unavailable; voice playback requires it. Use the Docker deployment or install the native dependencies.");
+        }
         client.Log += OnDiscordLogAsync;
         client.Ready += OnReadyAsync;
         client.SlashCommandExecuted += OnSlashCommandExecutedAsync;
@@ -44,20 +76,38 @@ internal sealed class DiscordBotService(
         client.AutocompleteExecuted -= OnAutocompleteExecutedAsync;
         client.MessageReceived -= OnMessageReceivedAsync;
         client.ButtonExecuted -= OnButtonExecutedAsync;
-        await client.StopAsync();
-        await client.LogoutAsync();
-        await base.StopAsync(cancellationToken);
+        Task[] handlers;
+        lock (_handlersLock)
+        {
+            _shutdown.Cancel();
+            handlers = _handlers.ToArray();
+        }
+        try
+        {
+            await Task.WhenAll(handlers).WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            try
+            {
+                await playbackManager.DisposeAsync();
+            }
+            finally
+            {
+                await client.StopAsync();
+                await client.LogoutAsync();
+                client.Log -= OnDiscordLogAsync;
+                if (Discord.LibDave.Dave.CheckAvailability())
+                {
+                    Discord.LibDave.Dave.SetLogSink((_, _, _, _) => { });
+                }
+                await base.StopAsync(cancellationToken);
+            }
+        }
     }
 
     private Task OnDiscordLogAsync(LogMessage message)
     {
-        // libdave emits a log line for every silence frame it skips, which floods the
-        // console during normal playback. Drop those unless they carry an exception.
-        if (message.Exception is null && IsDaveNoise(message.Message))
-        {
-            return Task.CompletedTask;
-        }
-
         var level = message.Severity switch
         {
             LogSeverity.Critical => LogLevel.Critical,
@@ -72,33 +122,40 @@ internal sealed class DiscordBotService(
         return Task.CompletedTask;
     }
 
-    private static bool IsDaveNoise(string? message)
-    {
-        if (string.IsNullOrEmpty(message))
-        {
-            return false;
-        }
-
-        return message.Contains("skipping silence", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("Decrypt skipping", StringComparison.OrdinalIgnoreCase);
-    }
-
     private Task OnMessageReceivedAsync(SocketMessage socketMessage) =>
         RunDetached(() => HandleMessageReceivedAsync(socketMessage), nameof(OnMessageReceivedAsync));
 
     private Task RunDetached(Func<Task> work, string handlerName)
     {
-        _ = Task.Run(async () =>
+        lock (_handlersLock)
         {
-            try
+            if (_shutdown.IsCancellationRequested)
             {
-                await work();
+                return Task.CompletedTask;
             }
-            catch (Exception exception)
+            var task = Task.Run(async () =>
             {
-                logger.LogError(exception, "Handler {HandlerName} failed", handlerName);
-            }
-        });
+                try
+                {
+                    await work();
+                }
+                catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+                {
+                }
+                catch (Exception exception)
+                {
+                    logger.LogError(exception, "Handler {HandlerName} failed", handlerName);
+                }
+            });
+            _handlers.Add(task);
+            _ = task.ContinueWith(completed =>
+            {
+                lock (_handlersLock)
+                {
+                    _handlers.Remove(completed);
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
 
         return Task.CompletedTask;
     }
@@ -185,15 +242,15 @@ internal sealed class DiscordBotService(
         var prefix = _options.CommandPrefix;
         var help = $"""
             **Plex music bot commands**
-            `{prefix}play <song, artist, or album>` — search for a track
-            `{prefix}playlist` — list Plex playlists
-            `{prefix}playlist <name>` — play a Plex playlist
-            `{prefix}playlist --shuffle <name>` — shuffle and play a playlist
-            `{prefix}queue` — show the queue
-            `{prefix}nowplaying` — show the current track
-            `{prefix}pause` / `{prefix}resume` — pause or resume
-            `{prefix}skip` — skip the current track
-            `{prefix}stop` — stop and clear the queue
+            `{prefix}play <song, artist, or album>` - search for a track
+            `{prefix}playlist` - list Plex playlists
+            `{prefix}playlist <name>` - play a Plex playlist
+            `{prefix}playlist --shuffle <name>` - shuffle and play a playlist
+            `{prefix}queue` - show the queue
+            `{prefix}nowplaying` - show the current track
+            `{prefix}pause` / `{prefix}resume` - pause or resume
+            `{prefix}skip` - skip the current track
+            `{prefix}stop` - stop and clear the queue
             `{prefix}leave` - disconnect the bot
             `{prefix}cleanup` - delete the bot's messages in the channel
             """;
@@ -226,7 +283,8 @@ internal sealed class DiscordBotService(
 
         try
         {
-            var messages = await channel.GetMessagesAsync(500).FlattenAsync();
+            var requestOptions = new RequestOptions { CancelToken = _shutdown.Token };
+            var messages = await channel.GetMessagesAsync(500, options: requestOptions).FlattenAsync();
             var targets = messages
                 .Where(m => m.Id != message.Id && (m.Author.Id == botId || IsBotCommandMessage(m)))
                 .ToList();
@@ -247,7 +305,7 @@ internal sealed class DiscordBotService(
                 {
                     try
                     {
-                        await channel.DeleteMessagesAsync(batch);
+                        await channel.DeleteMessagesAsync(batch, requestOptions);
                         deleted += batch.Length;
                     }
                     catch (Discord.Net.HttpException exception)
@@ -266,7 +324,7 @@ internal sealed class DiscordBotService(
             {
                 try
                 {
-                    await candidate.DeleteAsync();
+                    await candidate.DeleteAsync(requestOptions);
                     deleted++;
                 }
                 catch (Discord.Net.HttpException exception)
@@ -293,7 +351,7 @@ internal sealed class DiscordBotService(
 
         var notice = await channel.SendMessageAsync(summary);
 
-        await Task.Delay(TimeSpan.FromSeconds(5));
+        await Task.Delay(TimeSpan.FromSeconds(5), _shutdown.Token);
 
         try
         {
@@ -306,7 +364,18 @@ internal sealed class DiscordBotService(
     }
 
     private bool IsBotCommandMessage(IMessage message) =>
-        message.Content.StartsWith(_options.CommandPrefix, StringComparison.Ordinal);
+        IsKnownCommand(message.Content, _options.CommandPrefix);
+
+    internal static bool IsKnownCommand(string content, string prefix)
+    {
+        if (!content.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var command = content[prefix.Length..].Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        return command?.ToLowerInvariant() is "help" or "play" or "playlist" or "skip" or "pause"
+            or "resume" or "stop" or "leave" or "queue" or "nowplaying" or "cleanup";
+    }
 
     private Task OnReadyAsync()
     {
@@ -315,8 +384,7 @@ internal sealed class DiscordBotService(
             return Task.CompletedTask;
         }
 
-        _ = RegisterCommandsAsync();
-        return Task.CompletedTask;
+        return RunDetached(RegisterCommandsAsync, nameof(OnReadyAsync));
     }
 
     private async Task RegisterCommandsAsync()
@@ -388,9 +456,10 @@ internal sealed class DiscordBotService(
                         : "Nothing is playing or queued.");
                     break;
                 case "leave":
-                    await RespondAsync(command, await playbackManager.LeaveAsync(GetGuildId(command))
-                        ? "Disconnected and cleared the queue."
-                        : "The bot is not connected.");
+                    await command.DeferAsync();
+                    var left = await playbackManager.LeaveAsync(GetGuildId(command));
+                    await command.ModifyOriginalResponseAsync(message => message.Content = left
+                        ? "Disconnected and cleared the queue." : "The bot is not connected.");
                     break;
                 case "nowplaying":
                     await HandleNowPlayingAsync(command);
@@ -471,7 +540,7 @@ internal sealed class DiscordBotService(
             command.Channel,
             async (content, components) => await command.ModifyOriginalResponseAsync(message =>
             {
-                message.Content = content;
+                message.Content = SafeText.Message(content);
                 message.Components = components;
             }));
     }
@@ -494,7 +563,7 @@ internal sealed class DiscordBotService(
             query,
             user,
             message.Channel,
-            async (content, components) => await message.Channel.SendMessageAsync(content, components: components));
+            async (content, components) => await message.Channel.SendMessageAsync(SafeText.Message(content), components: components, allowedMentions: AllowedMentions.None));
     }
 
     private async Task SearchAndRespondAsync(
@@ -503,7 +572,13 @@ internal sealed class DiscordBotService(
         IMessageChannel channel,
         Func<string, MessageComponent?, Task> respondAsync)
     {
-        var matches = await plexClient.SearchTracksAsync(query);
+        var matches = await plexClient.SearchTracksAsync(query, _shutdown.Token);
+        var voiceChannel = user.VoiceChannel;
+        if (voiceChannel is null)
+        {
+            await respondAsync("Join a voice channel before choosing music.", null);
+            return;
+        }
         if (matches.Count == 0)
         {
             await respondAsync($"No playable Plex track matched `{query}`.", null);
@@ -515,7 +590,7 @@ internal sealed class DiscordBotService(
             var track = matches[0].Track;
             var result = playbackManager.Enqueue(
                 user.Guild.Id,
-                user.VoiceChannel!,
+                voiceChannel,
                 channel,
                 track,
                 user.DisplayName);
@@ -533,7 +608,7 @@ internal sealed class DiscordBotService(
         _pendingSelections[selectionId] = new PendingTrackSelection(
             user.Id,
             user.Guild.Id,
-            user.VoiceChannel!,
+            voiceChannel,
             channel,
             user.DisplayName,
             matches.Select(match => match.Track).ToArray(),
@@ -594,7 +669,16 @@ internal sealed class DiscordBotService(
             return;
         }
 
-        _pendingSelections.TryRemove(parts[1], out _);
+        if (component.User is not SocketGuildUser user || user.VoiceChannel?.Id != selection.VoiceChannel.Id)
+        {
+            await component.RespondAsync("Rejoin the voice channel where you started this search, or search again.", ephemeral: true);
+            return;
+        }
+        if (!_pendingSelections.TryRemove(parts[1], out _))
+        {
+            await component.RespondAsync("That selection has already been used.", ephemeral: true);
+            return;
+        }
         var track = selection.Tracks[index];
         var result = playbackManager.Enqueue(
             selection.GuildId,
@@ -605,7 +689,7 @@ internal sealed class DiscordBotService(
         var status = result.StartsImmediately ? "Starting" : $"Queued at position {result.Position}";
         await component.UpdateAsync(message =>
         {
-            message.Content = $"{status}: {FormatTrack(track)}";
+            message.Content = SafeText.Message($"{status}: {FormatTrack(track)}");
             message.Components = new ComponentBuilder().Build();
         });
     }
@@ -620,10 +704,10 @@ internal sealed class DiscordBotService(
         }
 
         var playbackState = status.IsPaused ? "Paused" : "Playing";
-        var duration = track.Duration is { } value ? $" • {FormatDuration(value)}" : string.Empty;
+        var duration = track.Duration is { } value ? $" - {FormatDuration(value)}" : string.Empty;
         await RespondAsync(
             command,
-            $"{playbackState}: **{track.Title}** — *{track.Artist}*\nAlbum: *{track.Album}*{duration}\nRequested by {status.RequestedBy}");
+            $"{playbackState}: **{track.Title}** - *{track.Artist}*\nAlbum: *{track.Album}*{duration}\nRequested by {status.RequestedBy}");
     }
 
     private async Task HandleQueueAsync(SocketSlashCommand command)
@@ -638,14 +722,14 @@ internal sealed class DiscordBotService(
         var lines = new List<string>();
         if (status.Current is { } current)
         {
-            lines.Add($"Now: **{current.Title}** — *{current.Artist}*{(status.IsPaused ? " (paused)" : string.Empty)}");
+            lines.Add($"Now: **{current.Title}** - *{current.Artist}*{(status.IsPaused ? " (paused)" : string.Empty)}");
         }
 
         lines.AddRange(status.Queue.Take(10).Select((track, index) =>
-            $"{index + 1}. **{track.Title}** — *{track.Artist}*"));
+            $"{index + 1}. **{track.Title}** - *{track.Artist}*"));
         if (status.Queue.Count > 10)
         {
-            lines.Add($"…and {status.Queue.Count - 10} more.");
+            lines.Add($"...and {status.Queue.Count - 10} more.");
         }
 
         await RespondAsync(command, string.Join('\n', lines));
@@ -675,13 +759,13 @@ internal sealed class DiscordBotService(
         }
 
         var lines = playlists.Take(25).Select(playlist =>
-            $"• **{playlist.Title}** — {playlist.TrackCount} tracks{(playlist.IsSmart ? " (smart)" : string.Empty)}").ToList();
+            $"- **{playlist.Title}** - {playlist.TrackCount} tracks{(playlist.IsSmart ? " (smart)" : string.Empty)}").ToList();
         if (playlists.Count > 25)
         {
-            lines.Add($"…and {playlists.Count - 25} more. Start typing a query in `/playlist` to find them.");
+            lines.Add($"...and {playlists.Count - 25} more. Start typing a query in `/playlist` to find them.");
         }
 
-        await command.ModifyOriginalResponseAsync(message => message.Content = string.Join('\n', lines));
+        await command.ModifyOriginalResponseAsync(message => message.Content = SafeText.Message(string.Join('\n', lines)));
     }
 
     private async Task HandlePlaylistPlayAsync(
@@ -697,19 +781,19 @@ internal sealed class DiscordBotService(
         var shuffle = command.Data.Options.FirstOrDefault(option => option.Name == "shuffle")?.Value as bool? ?? false;
         await command.DeferAsync();
 
-        var playlist = await plexClient.FindAudioPlaylistAsync(name);
+        var playlist = await plexClient.FindAudioPlaylistAsync(name, _shutdown.Token);
         if (playlist is null)
         {
             await command.ModifyOriginalResponseAsync(message =>
-                message.Content = $"No Plex audio playlist matched `{name}`.");
+                message.Content = SafeText.Message($"No Plex audio playlist matched `{name}`."));
             return;
         }
 
-        var tracks = (await plexClient.GetPlaylistTracksAsync(playlist.RatingKey)).ToList();
+        var tracks = (await plexClient.GetPlaylistTracksAsync(playlist.RatingKey, _shutdown.Token)).ToList();
         if (tracks.Count == 0)
         {
             await command.ModifyOriginalResponseAsync(message =>
-                message.Content = $"The Plex playlist **{playlist.Title}** contains no playable tracks.");
+                message.Content = SafeText.Message($"The Plex playlist **{playlist.Title}** contains no playable tracks."));
             return;
         }
 
@@ -720,7 +804,7 @@ internal sealed class DiscordBotService(
 
         var result = playbackManager.EnqueueRange(
             user.Guild.Id,
-            user.VoiceChannel,
+            user.VoiceChannel ?? throw new InvalidOperationException("Rejoin voice before playing a playlist."),
             command.Channel,
             tracks,
             user.DisplayName);
@@ -730,7 +814,7 @@ internal sealed class DiscordBotService(
         var shuffleText = shuffle ? " in shuffled order" : string.Empty;
 
         await command.ModifyOriginalResponseAsync(message =>
-            message.Content = $"{status}: **{playlist.Title}** ({tracks.Count} tracks{shuffleText}).{unavailableText}");
+            message.Content = SafeText.Message($"{status}: **{playlist.Title}** ({tracks.Count} tracks{shuffleText}).{unavailableText}"));
     }
 
     private async Task HandleMessagePlaylistAsync(
@@ -748,13 +832,13 @@ internal sealed class DiscordBotService(
             }
 
             var lines = playlists.Take(25).Select(playlist =>
-                $"• **{playlist.Title}** — {playlist.TrackCount} tracks{(playlist.IsSmart ? " (smart)" : string.Empty)}").ToList();
+                $"- **{playlist.Title}** - {playlist.TrackCount} tracks{(playlist.IsSmart ? " (smart)" : string.Empty)}").ToList();
             if (playlists.Count > 25)
             {
-                lines.Add($"…and {playlists.Count - 25} more.");
+                lines.Add($"...and {playlists.Count - 25} more.");
             }
 
-            await message.Channel.SendMessageAsync(string.Join('\n', lines));
+            await message.Channel.SendMessageAsync(SafeText.Message(string.Join('\n', lines)), allowedMentions: AllowedMentions.None);
             return;
         }
 
@@ -766,17 +850,17 @@ internal sealed class DiscordBotService(
 
         var shuffle = arguments.StartsWith("--shuffle ", StringComparison.OrdinalIgnoreCase);
         var name = shuffle ? arguments[10..].Trim() : arguments;
-        var playlist = await plexClient.FindAudioPlaylistAsync(name);
+        var playlist = await plexClient.FindAudioPlaylistAsync(name, _shutdown.Token);
         if (playlist is null)
         {
-            await message.Channel.SendMessageAsync($"No Plex audio playlist matched `{name}`.");
+            await message.Channel.SendMessageAsync(SafeText.Message($"No Plex audio playlist matched `{name}`."), allowedMentions: AllowedMentions.None);
             return;
         }
 
-        var tracks = (await plexClient.GetPlaylistTracksAsync(playlist.RatingKey)).ToList();
+        var tracks = (await plexClient.GetPlaylistTracksAsync(playlist.RatingKey, _shutdown.Token)).ToList();
         if (tracks.Count == 0)
         {
-            await message.Channel.SendMessageAsync($"The Plex playlist **{playlist.Title}** contains no playable tracks.");
+            await message.Channel.SendMessageAsync(SafeText.Message($"The Plex playlist **{playlist.Title}** contains no playable tracks."), allowedMentions: AllowedMentions.None);
             return;
         }
 
@@ -787,7 +871,7 @@ internal sealed class DiscordBotService(
 
         var result = playbackManager.EnqueueRange(
             user.Guild.Id,
-            user.VoiceChannel,
+            user.VoiceChannel ?? throw new InvalidOperationException("Rejoin voice before playing a playlist."),
             message.Channel,
             tracks,
             user.DisplayName);
@@ -795,7 +879,7 @@ internal sealed class DiscordBotService(
         var status = result.StartsImmediately ? "Starting now" : $"Queued from position {result.Position}";
         var unavailableText = unavailable > 0 ? $" Skipped {unavailable} unavailable entries." : string.Empty;
         await message.Channel.SendMessageAsync(
-            $"{status}: **{playlist.Title}** ({tracks.Count} tracks{(shuffle ? " in shuffled order" : string.Empty)}).{unavailableText}");
+            SafeText.Message($"{status}: **{playlist.Title}** ({tracks.Count} tracks{(shuffle ? " in shuffled order" : string.Empty)}).{unavailableText}"), allowedMentions: AllowedMentions.None);
     }
 
     private static IReadOnlyList<ApplicationCommandProperties> BuildCommands() =>
@@ -836,7 +920,7 @@ internal sealed class DiscordBotService(
         command.GuildId ?? throw new InvalidOperationException("This command can only be used in a server.");
 
     private static Task RespondAsync(SocketSlashCommand command, string message) =>
-        command.RespondAsync(message);
+        command.RespondAsync(SafeText.Message(message), allowedMentions: AllowedMentions.None);
 
     private static string FormatDuration(TimeSpan duration) =>
         duration.TotalHours >= 1 ? duration.ToString(@"h\:mm\:ss") : duration.ToString(@"m\:ss");
@@ -849,7 +933,7 @@ internal sealed class DiscordBotService(
             return "Nothing is playing.";
         }
 
-        return $"{(status.IsPaused ? "Paused" : "Playing")}: {FormatTrack(track)}\nRequested by {status.RequestedBy}";
+        return SafeText.Message($"{(status.IsPaused ? "Paused" : "Playing")}: {FormatTrack(track)}\nRequested by {status.RequestedBy}");
     }
 
     private string FormatQueue(ulong guildId)
@@ -869,20 +953,20 @@ internal sealed class DiscordBotService(
         lines.AddRange(status.Queue.Take(10).Select((track, index) => $"{index + 1}. {FormatTrack(track)}"));
         if (status.Queue.Count > 10)
         {
-            lines.Add($"…and {status.Queue.Count - 10} more.");
+            lines.Add($"...and {status.Queue.Count - 10} more.");
         }
 
-        return string.Join('\n', lines);
+        return SafeText.Message(string.Join('\n', lines));
     }
 
     private static string FormatTrack(PlexTrack track)
     {
         var duration = track.Duration is { } value ? $" ({FormatDuration(value)})" : string.Empty;
-        return $"**{track.Title}** — *{track.Artist}* · *{track.Album}*{duration}";
+        return $"**{track.Title}** - *{track.Artist}* - *{track.Album}*{duration}";
     }
 
     private static string Truncate(string value, int maximumLength) =>
-        value.Length <= maximumLength ? value : value[..(maximumLength - 1)] + "…";
+        value.Length <= maximumLength ? value : value[..(maximumLength - 3)] + "...";
 
     private static void Shuffle<T>(IList<T> items)
     {

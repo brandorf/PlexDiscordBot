@@ -7,8 +7,8 @@ namespace PlexDiscordBot;
 internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> options)
 {
     private const int PageSize = 100;
-    private const int MaxSplitWords = 6;
-    private const int MaxSearchRequests = 6;
+    private const int MaxSearchWords = 16;
+    private readonly SemaphoreSlim _searchLock = new(2, 2);
     private readonly BotOptions _options = options.Value;
     private readonly SemaphoreSlim _playlistCacheLock = new(1, 1);
     private IReadOnlyList<PlexPlaylist>? _playlistCache;
@@ -26,46 +26,66 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
         string query,
         CancellationToken cancellationToken = default)
     {
-        var words = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var words = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (words.Length == 0)
         {
             return [];
         }
 
-        // Plex matches the whole query string against a single field, so "pink floyd sorrow"
-        // finds nothing. Try every artist/title split of the query as its own search and let
-        // the scoring below decide which interpretation the user meant.
-        var interpretations = BuildInterpretations(words);
-        var searchTerms = interpretations
-            .Select(interpretation => interpretation.TitleText)
-            .Append(string.Join(' ', words))
-            .Where(term => !string.IsNullOrWhiteSpace(term))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(MaxSearchRequests)
-            .ToArray();
+        if (words.Length > MaxSearchWords)
+        {
+            throw new ArgumentException($"Search queries must contain at most {MaxSearchWords} words.", nameof(query));
+        }
 
-        var pages = await Task.WhenAll(
-            searchTerms.Select(term => SearchRawAsync(term, cancellationToken)));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        cancellationToken = timeout.Token;
+        await _searchLock.WaitAsync(cancellationToken);
+        try
+        {
+            var interpretations = BuildInterpretations(words);
+            var searchTerms = interpretations
+                .Select(interpretation => interpretation.TitleText)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
 
-        var tracks = pages
-            .SelectMany(page => page)
-            .DistinctBy(track => track.StreamUrl)
-            .ToArray();
-
-        return tracks
-            .Select((track, index) => new
+            var candidates = new Dictionary<string, PlexTrack>();
+            foreach (var term in searchTerms)
             {
-                Match = new PlexTrackMatch(
-                    track,
-                    interpretations.Max(interpretation => CalculateConfidence(interpretation, track))),
-                PlexOrder = index
-            })
-            .Where(result => result.Match.Confidence > 0)
-            .OrderByDescending(result => result.Match.Confidence)
-            .ThenBy(result => result.PlexOrder)
-            .Take(5)
-            .Select(result => result.Match)
-            .ToArray();
+                foreach (var track in await SearchRawAsync(term, cancellationToken))
+                {
+                    candidates.TryAdd(track.StreamUrl, track);
+                }
+            }
+            var normalizedInterpretations = interpretations.Select(item => new QueryInterpretation(
+                item.ArtistText is null ? null : Normalize(item.ArtistText), Normalize(item.TitleText))).ToArray();
+
+            return candidates.Values
+                .Select((track, index) => new
+                {
+                    Track = track,
+                    Title = Normalize(track.Title),
+                    Artist = Normalize(track.Artist),
+                    Album = Normalize(track.Album),
+                    PlexOrder = index
+                })
+                .Select(result => new
+                {
+                    Match = new PlexTrackMatch(result.Track, normalizedInterpretations.Max(interpretation =>
+                        CalculateConfidence(interpretation, result.Title, result.Artist, result.Album))),
+                    result.PlexOrder
+                })
+                .Where(result => result.Match.Confidence > 0)
+                .OrderByDescending(result => result.Match.Confidence)
+                .ThenBy(result => result.PlexOrder)
+                .Take(5)
+                .Select(result => result.Match)
+                .ToArray();
+        }
+        finally
+        {
+            _searchLock.Release();
+        }
     }
 
     private async Task<IReadOnlyList<PlexTrack>> SearchRawAsync(
@@ -75,22 +95,27 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
         var searchPath = string.IsNullOrWhiteSpace(_options.PlexMusicSectionId)
             ? "search"
             : $"library/sections/{Uri.EscapeDataString(_options.PlexMusicSectionId)}/search";
-        var requestUri = $"{searchPath}?type=10&limit=50&query={Uri.EscapeDataString(query)}";
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
-        request.Headers.Add("X-Plex-Container-Start", "0");
-        request.Headers.Add("X-Plex-Container-Size", "50");
-        using var response = await httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
-
-        await using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
-        var document = await XDocument.LoadAsync(content, LoadOptions.None, cancellationToken);
-        return document.Descendants("Track")
-            .Select(ParseTrack)
-            .OfType<PlexTrack>()
-            .DistinctBy(track => track.StreamUrl)
-            .Take(50)
-            .ToArray();
+        var requestUri = $"{searchPath}?type=10&query={Uri.EscapeDataString(query)}";
+        var tracks = new List<PlexTrack>();
+        var seen = new HashSet<string>();
+        var start = 0;
+        while (true)
+        {
+            var document = await GetPageAsync(requestUri, start, cancellationToken);
+            var page = document.Descendants("Track").ToArray();
+            var fingerprint = string.Join('|', page.Select(element =>
+                (string?)element.Attribute("ratingKey") ?? (string?)element.Descendants("Part").FirstOrDefault()?.Attribute("key")));
+            if (page.Length > 0 && !seen.Add(fingerprint))
+            {
+                throw new InvalidOperationException("Plex returned a repeated search page; refusing to rank incomplete results.");
+            }
+            tracks.AddRange(page.Select(ParseTrack).OfType<PlexTrack>());
+            if (!HasNextPage(document, start, page.Length))
+            {
+                return tracks;
+            }
+            start += page.Length;
+        }
     }
 
     private static IReadOnlyList<QueryInterpretation> BuildInterpretations(string[] words)
@@ -100,7 +125,7 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
             new(null, string.Join(' ', words))
         };
 
-        if (words.Length is < 2 or > MaxSplitWords)
+        if (words.Length < 2)
         {
             return interpretations;
         }
@@ -118,11 +143,9 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
         return interpretations;
     }
 
-    private static double CalculateConfidence(QueryInterpretation interpretation, PlexTrack track)
+    private static double CalculateConfidence(QueryInterpretation interpretation, string normalizedTitle, string normalizedArtist, string normalizedAlbum)
     {
-        var normalizedTitle = Normalize(track.Title);
-        var normalizedArtist = Normalize(track.Artist);
-        var queryTitle = Normalize(interpretation.TitleText);
+        var queryTitle = interpretation.TitleText;
 
         if (interpretation.ArtistText is null)
         {
@@ -147,6 +170,10 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
             {
                 return 0.92;
             }
+            if (queryTitle == normalizedAlbum)
+            {
+                return 0.9;
+            }
 
             var searchableWords = combined.Split(
                 ' ',
@@ -168,12 +195,12 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
                 return 0.9;
             }
 
-            return coverage * 0.8;
+            return 0;
         }
 
         // Artist and title were supplied separately, so both halves have to line up before
         // this interpretation is worth anything.
-        var queryArtist = Normalize(interpretation.ArtistText);
+        var queryArtist = interpretation.ArtistText;
         var artistScore = ScoreField(queryArtist, normalizedArtist);
         var titleScore = ScoreField(queryTitle, normalizedTitle);
         if (artistScore == 0 || titleScore == 0)
@@ -201,7 +228,7 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
             return 1;
         }
 
-        if (value.Contains(query, StringComparison.Ordinal))
+        if (($" {value} ").Contains($" {query} ", StringComparison.Ordinal))
         {
             return 0.85;
         }
@@ -242,7 +269,8 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
             while (true)
             {
                 var document = await GetPageAsync("playlists?playlistType=audio", start, cancellationToken);
-                var page = document.Descendants("Playlist")
+                var elements = document.Descendants("Playlist").ToArray();
+                var page = elements
                     .Where(element => string.Equals(
                         (string?)element.Attribute("playlistType"),
                         "audio",
@@ -256,12 +284,12 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
                     .ToArray();
 
                 playlists.AddRange(page);
-                if (!HasNextPage(document, start, page.Length))
+                if (!HasNextPage(document, start, elements.Length))
                 {
                     break;
                 }
 
-                start += page.Length;
+                start += elements.Length;
             }
 
             _playlistCache = playlists
@@ -322,7 +350,7 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
         request.Headers.Add("X-Plex-Container-Start", start.ToString(CultureInfo.InvariantCulture));
         request.Headers.Add("X-Plex-Container-Size", PageSize.ToString(CultureInfo.InvariantCulture));
 
-        using var response = await httpClient.SendAsync(request, cancellationToken);
+        using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
         await using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
         return await XDocument.LoadAsync(content, LoadOptions.None, cancellationToken);
@@ -330,16 +358,17 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
 
     private static bool HasNextPage(XDocument document, int start, int pageCount)
     {
+        var total = (int?)document.Root?.Attribute("totalSize");
+        if (pageCount == 0 && total is { } expected && start < expected)
+        {
+            throw new InvalidOperationException("Plex ended pagination before all advertised results were returned.");
+        }
         if (pageCount == 0)
         {
             return false;
         }
 
-        var container = document.Root;
-        var total = (int?)container?.Attribute("totalSize")
-            ?? (int?)container?.Attribute("size")
-            ?? pageCount;
-        return start + pageCount < total;
+        return total is { } totalSize ? start + pageCount < totalSize : pageCount == PageSize;
     }
 
     private PlexTrack? ParseTrack(XElement track)

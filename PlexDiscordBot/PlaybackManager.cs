@@ -11,7 +11,15 @@ namespace PlexDiscordBot;
 internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<PlaybackManager> logger)
     : IAsyncDisposable
 {
-    private readonly ConcurrentDictionary<ulong, GuildPlayer> _players = new();
+    private readonly Dictionary<ulong, PlayerSlot> _players = new();
+    private readonly object _playersLock = new();
+    private bool _disposed;
+
+    private sealed class PlayerSlot(GuildPlayer player)
+    {
+        public GuildPlayer Player { get; } = player;
+        public Task? Closing { get; set; }
+    }
 
     private TimeSpan? IdleTimeout =>
         options.Value.IdleDisconnectSeconds > 0
@@ -25,11 +33,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         PlexTrack track,
         string requestedBy)
     {
-        var player = _players.GetOrAdd(
-            guildId,
-            _ => new GuildPlayer(options.Value.FfmpegPath, IdleTimeout, logger));
-
-        return player.Enqueue(new QueuedTrack(track, voiceChannel, textChannel, requestedBy));
+        return EnqueueRange(guildId, voiceChannel, textChannel, [track], requestedBy);
     }
 
     public QueueResult EnqueueRange(
@@ -44,49 +48,99 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             throw new ArgumentException("At least one track is required.", nameof(tracks));
         }
 
-        var player = _players.GetOrAdd(
-            guildId,
-            _ => new GuildPlayer(options.Value.FfmpegPath, IdleTimeout, logger));
-        var items = tracks
-            .Select(track => new QueuedTrack(track, voiceChannel, textChannel, requestedBy))
-            .ToArray();
-        return player.EnqueueRange(items);
+        ArgumentNullException.ThrowIfNull(voiceChannel);
+        lock (_playersLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_players.TryGetValue(guildId, out var slot))
+            {
+                slot = new PlayerSlot(new GuildPlayer(options.Value.FfmpegPath, IdleTimeout, logger));
+                _players.Add(guildId, slot);
+            }
+
+            if (slot.Closing is not null)
+            {
+                throw new InvalidOperationException("The bot is still leaving voice. Try again after it disconnects.");
+            }
+
+            var items = tracks.Select(track => new QueuedTrack(track, voiceChannel, textChannel, requestedBy)).ToArray();
+            return slot.Player.EnqueueRange(items);
+        }
     }
 
     public bool Skip(ulong guildId) =>
-        _players.TryGetValue(guildId, out var player) && player.Skip();
+        WithPlayer(guildId, player => player.Skip());
 
     public bool Pause(ulong guildId) =>
-        _players.TryGetValue(guildId, out var player) && player.Pause();
+        WithPlayer(guildId, player => player.Pause());
 
     public bool Resume(ulong guildId) =>
-        _players.TryGetValue(guildId, out var player) && player.Resume();
+        WithPlayer(guildId, player => player.Resume());
 
     public bool Stop(ulong guildId) =>
-        _players.TryGetValue(guildId, out var player) && player.Stop();
+        WithPlayer(guildId, player => player.Stop());
+
+    private bool WithPlayer(ulong guildId, Func<GuildPlayer, bool> action)
+    {
+        lock (_playersLock)
+        {
+            return !_disposed && _players.TryGetValue(guildId, out var slot)
+                && slot.Closing is null && action(slot.Player);
+        }
+    }
 
     public async Task<bool> LeaveAsync(ulong guildId)
     {
-        if (!_players.TryRemove(guildId, out var player))
+        Task closing;
+        lock (_playersLock)
         {
-            return false;
+            if (!_players.TryGetValue(guildId, out var slot))
+            {
+                return false;
+            }
+
+            closing = ClosePlayer(guildId, slot);
         }
 
-        await player.DisposeAsync();
+        await closing;
         return true;
     }
 
-    public PlaybackStatus? GetStatus(ulong guildId) =>
-        _players.TryGetValue(guildId, out var player) ? player.GetStatus() : null;
+    private Task ClosePlayer(ulong guildId, PlayerSlot slot) =>
+        slot.Closing ??= Task.Run(async () =>
+        {
+            try
+            {
+                await slot.Player.DisposeAsync();
+            }
+            finally
+            {
+                lock (_playersLock)
+                {
+                    _players.Remove(guildId);
+                }
+            }
+        });
+
+    public PlaybackStatus? GetStatus(ulong guildId)
+    {
+        lock (_playersLock)
+        {
+            return !_disposed && _players.TryGetValue(guildId, out var slot) && slot.Closing is null
+                ? slot.Player.GetStatus() : null;
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var player in _players.Values)
+        Task[] closing;
+        lock (_playersLock)
         {
-            await player.DisposeAsync();
+            _disposed = true;
+            closing = _players.Select(pair => ClosePlayer(pair.Key, pair.Value)).ToArray();
         }
 
-        _players.Clear();
+        await Task.WhenAll(closing);
     }
 
     private sealed class GuildPlayer : IAsyncDisposable
@@ -96,7 +150,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         private readonly ILogger _logger;
         private readonly ConcurrentQueue<QueuedTrack> _queue = new();
         private readonly SemaphoreSlim _queueSignal = new(0);
-        private readonly ManualResetEventSlim _pauseGate = new(true);
+        private readonly AsyncPauseGate _pauseGate = new();
         private readonly CancellationTokenSource _lifetime = new();
         private readonly object _stateLock = new();
         private readonly Task _worker;
@@ -121,15 +175,18 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
         public QueueResult EnqueueRange(IReadOnlyList<QueuedTrack> items)
         {
-            var startsImmediately = _current is null && _queue.IsEmpty;
-            var position = _queue.Count + (_current is null ? 1 : 2);
-            foreach (var item in items)
+            lock (_stateLock)
             {
-                _queue.Enqueue(item);
-            }
+                var startsImmediately = _current is null && _queue.IsEmpty;
+                var position = _queue.Count + (_current is null ? 1 : 2);
+                foreach (var item in items)
+                {
+                    _queue.Enqueue(item);
+                }
 
-            _queueSignal.Release(items.Count);
-            return new QueueResult(position, startsImmediately);
+                _queueSignal.Release(items.Count);
+                return new QueueResult(position, startsImmediately);
+            }
         }
 
         public bool Skip()
@@ -179,14 +236,11 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
         public bool Stop()
         {
-            var changed = false;
-            while (_queue.TryDequeue(out _))
-            {
-                changed = true;
-            }
-
             lock (_stateLock)
             {
+                var changed = !_queue.IsEmpty;
+                _queue.Clear();
+                while (_queueSignal.Wait(0)) { }
                 if (_current is not null)
                 {
                     changed = true;
@@ -195,9 +249,8 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
                 _paused = false;
                 _pauseGate.Set();
+                return changed;
             }
-
-            return changed;
         }
 
         public PlaybackStatus GetStatus()
@@ -223,14 +276,14 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                         continue;
                     }
 
-                    if (!_queue.TryDequeue(out var item))
-                    {
-                        continue;
-                    }
-
                     using var trackCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                    QueuedTrack item;
                     lock (_stateLock)
                     {
+                        if (!_queue.TryDequeue(out item!))
+                        {
+                            continue;
+                        }
                         _current = item;
                         _trackCancellation = trackCancellation;
                         _paused = false;
@@ -239,10 +292,11 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
                     try
                     {
-                        await EnsureConnectedAsync(item.VoiceChannel);
+                        await EnsureConnectedAsync(item.VoiceChannel, trackCancellation.Token);
+                        trackCancellation.Token.ThrowIfCancellationRequested();
                         await TrySendMessageAsync(
                             item.TextChannel,
-                            $"Now playing **{item.Track.Title}** — *{item.Track.Artist}* (requested by {item.RequestedBy})");
+                            $"Now playing **{item.Track.Title}** - *{item.Track.Artist}* (requested by {item.RequestedBy})");
                         await PlayTrackAsync(item.Track, trackCancellation.Token);
                     }
                     catch (OperationCanceledException) when (trackCancellation.IsCancellationRequested)
@@ -259,13 +313,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                             item.TextChannel,
                             $"Lost the Discord voice connection while playing **{item.Track.Title}**. Try again in a minute.");
 
-                        if (_audioClient is not null)
-                        {
-                            await _audioClient.StopAsync();
-                            _audioClient.Dispose();
-                            _audioClient = null;
-                            _voiceChannelId = null;
-                        }
+                        await DisconnectAsync();
                     }
                     catch (Exception exception)
                     {
@@ -318,23 +366,21 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
         private async Task DisconnectIdleAsync(TimeSpan idleTimeout)
         {
-            IAudioClient? audioClient;
-            lock (_stateLock)
-            {
-                audioClient = _audioClient;
-                _audioClient = null;
-                _voiceChannelId = null;
-            }
+            _logger.LogInformation(
+                "Leaving the voice channel after {IdleSeconds} seconds with nothing playing",
+                (int)idleTimeout.TotalSeconds);
+            await DisconnectAsync();
+        }
 
+        private async Task DisconnectAsync()
+        {
+            var audioClient = _audioClient;
+            _audioClient = null;
+            _voiceChannelId = null;
             if (audioClient is null)
             {
                 return;
             }
-
-            _logger.LogInformation(
-                "Leaving the voice channel after {IdleSeconds} seconds with nothing playing",
-                (int)idleTimeout.TotalSeconds);
-
             try
             {
                 await audioClient.StopAsync();
@@ -349,8 +395,9 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             }
         }
 
-        private async Task EnsureConnectedAsync(IVoiceChannel voiceChannel)
+        private async Task EnsureConnectedAsync(IVoiceChannel voiceChannel, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (_audioClient is not null
                 && _voiceChannelId == voiceChannel.Id
                 && _audioClient.ConnectionState == ConnectionState.Connected)
@@ -358,24 +405,27 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                 return;
             }
 
-            if (_audioClient is not null)
-            {
-                await _audioClient.StopAsync();
-                _audioClient.Dispose();
-                _audioClient = null;
-                _voiceChannelId = null;
-            }
+            await DisconnectAsync();
 
             for (var attempt = 1; attempt <= 3; attempt++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
+                    // Discord.Net cannot cancel ConnectAsync. Keep ownership until it finishes.
                     _audioClient = await voiceChannel.ConnectAsync(selfDeaf: true);
                     _voiceChannelId = voiceChannel.Id;
+                    cancellationToken.ThrowIfCancellationRequested();
                     return;
                 }
-                catch (Exception exception) when (exception is not OperationCanceledException && attempt < 3)
+                catch (Exception exception) when (exception is not OperationCanceledException)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (attempt == 3)
+                    {
+                        throw new InvalidOperationException(
+                            $"Could not join '{voiceChannel.Name}' after 3 attempts. Wait a few minutes before retrying.", exception);
+                    }
                     _logger.LogWarning(
                         exception,
                         "Discord voice connection to {ChannelName} timed out on attempt {Attempt}; resetting the voice session",
@@ -394,14 +444,9 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                         }
                     }
 
-                    await Task.Delay(TimeSpan.FromSeconds(attempt * 2), _lifetime.Token);
+                    await Task.Delay(TimeSpan.FromSeconds(attempt * 2), cancellationToken);
                 }
             }
-
-            throw new InvalidOperationException(
-                $"Could not join the voice channel '{voiceChannel.Name}' after 3 attempts. " +
-                "Discord may be rate limiting the bot's voice session, or the DAVE/MLS handshake " +
-                "may be failing; wait a few minutes before retrying.");
         }
 
         private async Task PlayTrackAsync(PlexTrack track, CancellationToken cancellationToken)
@@ -432,17 +477,17 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                 throw new InvalidOperationException("FFmpeg could not be started.");
             }
 
-            var errorTask = ffmpeg.StandardError.ReadToEndAsync(cancellationToken);
-            await using var discordStream = _audioClient!.CreatePCMStream(
-                AudioApplication.Music,
-                bufferMillis: 1000);
-
+            Task<string>? errorTask = null;
             try
             {
+                errorTask = ffmpeg.StandardError.ReadToEndAsync();
+                await using var discordStream = _audioClient!.CreatePCMStream(
+                    AudioApplication.Music,
+                    bufferMillis: 1000);
                 var buffer = new byte[3840];
                 while (true)
                 {
-                    _pauseGate.Wait(cancellationToken);
+                    await _pauseGate.WaitAsync(cancellationToken);
                     var bytesRead = await ffmpeg.StandardOutput.BaseStream.ReadAsync(buffer, cancellationToken);
                     if (bytesRead == 0)
                     {
@@ -457,7 +502,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
                 if (ffmpeg.ExitCode != 0)
                 {
-                    var error = await errorTask;
+                    var error = SafeText.RedactStreamCredentials(await errorTask, track.StreamUrl);
                     throw new InvalidOperationException($"FFmpeg exited with code {ffmpeg.ExitCode}: {error}");
                 }
             }
@@ -467,6 +512,11 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                 {
                     ffmpeg.Kill(entireProcessTree: true);
                 }
+                await ffmpeg.WaitForExitAsync();
+                if (errorTask is not null)
+                {
+                    await errorTask;
+                }
             }
         }
 
@@ -474,7 +524,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         {
             try
             {
-                await channel.SendMessageAsync(message);
+                await channel.SendMessageAsync(SafeText.Message(message), allowedMentions: AllowedMentions.None);
             }
             catch (Exception exception)
             {
@@ -496,15 +546,18 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             {
             }
 
-            if (_audioClient is not null)
+            finally
             {
-                await _audioClient.StopAsync();
-                _audioClient.Dispose();
+                try
+                {
+                    await DisconnectAsync();
+                }
+                finally
+                {
+                    _queueSignal.Dispose();
+                    _lifetime.Dispose();
+                }
             }
-
-            _pauseGate.Dispose();
-            _queueSignal.Dispose();
-            _lifetime.Dispose();
         }
     }
 }

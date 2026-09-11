@@ -21,6 +21,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="PlexDiscordBot.Tests" />
     <None Update="botsettings.json"
           CopyToOutputDirectory="PreserveNewest"
           CopyToPublishDirectory="Never" />

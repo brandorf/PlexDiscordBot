@@ -9,4 +9,5 @@ services:
       PlexToken: ${PLEX_TOKEN}
       PlexMusicSectionId: ${PLEX_MUSIC_SECTION_ID:-}
       CommandPrefix: "${COMMAND_PREFIX:-?}"
+      IdleDisconnectSeconds: ${IDLE_DISCONNECT_SECONDS:-300}
       FfmpegPath: ffmpeg

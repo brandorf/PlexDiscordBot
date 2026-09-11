@@ -6,13 +6,13 @@ Project memory for AI assistants. Keep this current when architecture or hard-wo
 
 A .NET 8 Discord music bot that streams from a Plex music library. It does not download from YouTube and does not need direct filesystem access to the media; it plays Plex stream URLs through FFmpeg into a Discord voice channel.
 
-Single project: `PlexDiscordBot/PlexDiscordBot.csproj`. Solution: `PlexDiscordBot.sln`. Deployed as a Docker container (content root `/app`).
+Application: `PlexDiscordBot/PlexDiscordBot.csproj`; regression tests: `PlexDiscordBot.Tests/PlexDiscordBot.Tests.csproj` (xUnit/Moq, no live credentials). Solution: `PlexDiscordBot.sln`. Deployed as a Docker container (content root `/app`).
 
 ## Architecture
 
 - `Program.cs` - host bootstrap, `BotOptions` binding with data annotation validation, `DiscordSocketClient` singleton, `PlexClient` typed `HttpClient`.
 - `DiscordBotService.cs` - `BackgroundService`. All Discord event handling, prefix and slash command dispatch, help text, `?cleanup`.
-- `PlaybackManager.cs` - one `GuildPlayer` per guild. `ConcurrentQueue<QueuedTrack>`, `SemaphoreSlim` queue signal, `ManualResetEventSlim` pause gate, a single cached `IAudioClient` reused across tracks, FFmpeg piping s16le PCM into `CreatePCMStream`.
+- `PlaybackManager.cs` - one `GuildPlayer` per guild, with creation and teardown coordinated under a manager lock. Enqueues are rejected while leaving. `ConcurrentQueue<QueuedTrack>`, `SemaphoreSlim` queue signal, `AsyncPauseGate`, a single cached `IAudioClient` reused across tracks, FFmpeg piping s16le PCM into `CreatePCMStream`.
 - `PlexClient` - Plex search and stream URL resolution.
 
 Commands: `help`, `play`, `playlist`, `skip`, `pause`, `resume`, `stop`, `leave`, `queue`, `nowplaying`, `cleanup`.
@@ -51,6 +51,10 @@ When the fix ships upstream: delete `local-packages/` and `nuget.config`, refere
 - **Never await long work in a Discord.Net gateway handler.** Doing so triggers `A MessageReceived handler is blocking the gateway task` then `GatewayReconnectException`, causing rapid disconnect/reconnect loops. All four handlers dispatch through `RunDetached`, which fires and forgets on `Task.Run` with a try/catch that logs. Keep new handlers on that pattern.
 - **Voice session churn trips gateway close 4021** (rate limited), which persists for minutes. Avoid tight reconnect loops.
 - Caching and reusing one `IAudioClient` across tracks is correct and was never the source of voice problems.
+- Native libdave output is separate from `DiscordSocketClient.Log`. Register `Dave.SetLogSink`; the severity enum is in `Discord.LibDave.Binding`. Keep warnings/errors, demote routine silence messages, and never let exceptions cross the native callback boundary.
+- `RunDetached` work is tracked and drained during shutdown. Keep gateway callbacks nonblocking. Discord.Net `ConnectAsync` cannot accept cancellation; keep ownership until it completes, then honor track cancellation before announcing/streaming.
+- Search tries every artist/title boundary for up to 16 words, paginates candidates, limits concurrent searches to two, and has a 30-second overall deadline. Failed/incomplete pagination must not lead to auto-play. Validate against live Plex before claiming universal server compatibility.
+- FFmpeg stderr can contain authenticated URLs. Redact credentials before logging it; process arguments still contain the stream URL.
 - Bots can always delete their own messages, but need Manage Messages for anyone else's; missing it surfaces as error 50013. Bulk delete only works on messages under 14 days old, so `?cleanup` falls back to individual deletes.
 - Builds attempted while the VS debugger is attached return a hot reload advisory instead of compile output. Detach before trusting a build result.
 - Em dashes and other non-ASCII characters have corrupted to `\uFFFD` during string replacements in this repo. Use ASCII in source edits.
