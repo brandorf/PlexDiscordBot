@@ -40,8 +40,9 @@ builder.Services.AddSingleton(new DiscordSocketClient(new DiscordSocketConfig
         | GatewayIntents.MessageContent,
     ConnectionTimeout = 30_000,
     LogGatewayIntentWarnings = false,
-    // Discord requires the DAVE end-to-end encryption protocol for voice; the
-    // native libdave library is shipped alongside the app by the Dockerfile.
+    // Discord requires the DAVE end-to-end encryption protocol for voice; disabling it
+    // makes the voice websocket close with 4017 "E2EE/DAVE protocol required".
+    // The native libdave library is shipped alongside the app by the Dockerfile.
     EnableVoiceDaveEncryption = true
 }));
 builder.Services.AddHttpClient<PlexClient>((services, client) =>

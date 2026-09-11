@@ -24,6 +24,22 @@ The bot does not download from YouTube or require direct access to the media fil
 
 For local development without Docker, install the .NET 8 SDK and FFmpeg.
 
+## Patched Discord.Net dependency
+
+This project does not use the released `Discord.Net` package. It references `3.20.1-davefix`, a locally built package restored from the `local-packages/` folder via `nuget.config`.
+
+Discord requires the DAVE end-to-end encryption protocol for voice connections; a client that opts out is rejected with close code 4017. However, Discord.Net 3.20.1 cannot complete the DAVE handshake ([discord-net/Discord.Net#3281](https://github.com/discord-net/Discord.Net/issues/3281)). `DaveSessionManager` passed only remote users to libdave as the recognized-user set, because decryptors are never created for the bot itself. libdave then rejected the bot's own MLS add proposal with `Unexpected user ID in add proposal`, leaving the group unestablished and producing a continuous stream of malformed frames until Discord rate limited the voice session.
+
+The patch adds the current user to the recognized-user set passed to `ProcessProposals` and `ProcessWelcome`.
+
+To rebuild the packages after changing the Discord.Net source:
+
+```
+dotnet pack <project> -c Release --version-suffix davefix -o <path-to>/PlexDiscordBot/local-packages
+```
+
+Once the fix ships upstream, delete `local-packages/` and `nuget.config` and reference the official package version instead.
+
 ## Discord setup
 
 1. Create an application in the Discord Developer Portal.
@@ -33,9 +49,26 @@ For local development without Docker, install the .NET 8 SDK and FFmpeg.
 5. Grant these bot permissions:
    - View Channels
    - Send Messages
+   - Embed Links
+   - Read Message History
+   - Manage Messages
    - Connect
    - Speak
 6. Open the generated URL and invite the bot to the desired Discord server.
+
+### Permissions used by the bot
+
+| Permission | Why it is needed |
+| --- | --- |
+| View Channels | See the text and voice channels it operates in |
+| Send Messages | Reply to commands and post playback status |
+| Embed Links | Render track and queue responses |
+| Read Message History | Read past messages so `?cleanup` can find them |
+| Manage Messages | Delete other users' bot commands during `?cleanup` |
+| Connect | Join the requesting user's voice channel |
+| Speak | Stream audio into the voice channel |
+
+Without **Manage Messages**, `?cleanup` can only delete the bot's own messages; Discord rejects the other deletions with error `50013: Missing Permissions`. Both **Manage Messages** and **Read Message History** must also be allowed by any channel-level permission overrides in the server.
 
 ### Enable the Message Content intent
 
@@ -264,6 +297,7 @@ Every playback command also has a message-command form using the configured pref
 | `?queue` / `?nowplaying` | Show queue or playback status |
 | `?pause` / `?resume` / `?skip` | Control current playback |
 | `?stop` / `?leave` | Clear playback or disconnect |
+| `?cleanup` | Delete the bot's messages and prefix commands in the channel |
 
 If Discord privacy settings prevent direct messages, `?help` reports that it could not deliver the DM.
 

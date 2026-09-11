@@ -37,6 +37,10 @@ USER $APP_UID
 FROM mcr.microsoft.com/dotnet/sdk:8.0-noble AS build
 ARG BUILD_CONFIGURATION=Release
 WORKDIR /src
+# The locally built Discord.Net packages (DAVE/MLS fix for discord-net/Discord.Net#3281)
+# are restored from the repo-local feed declared in nuget.config.
+COPY nuget.config ./
+COPY local-packages/ local-packages/
 COPY PlexDiscordBot/PlexDiscordBot.csproj PlexDiscordBot/
 RUN dotnet restore PlexDiscordBot/PlexDiscordBot.csproj
 COPY PlexDiscordBot/ PlexDiscordBot/

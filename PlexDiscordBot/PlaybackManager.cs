@@ -237,6 +237,25 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                     catch (OperationCanceledException) when (trackCancellation.IsCancellationRequested)
                     {
                     }
+                    catch (OperationCanceledException exception)
+                    {
+                        _logger.LogWarning(
+                            exception,
+                            "Discord closed the voice connection while streaming {Artist} - {Title}",
+                            item.Track.Artist,
+                            item.Track.Title);
+                        await TrySendMessageAsync(
+                            item.TextChannel,
+                            $"Lost the Discord voice connection while playing **{item.Track.Title}**. Try again in a minute.");
+
+                        if (_audioClient is not null)
+                        {
+                            await _audioClient.StopAsync();
+                            _audioClient.Dispose();
+                            _audioClient = null;
+                            _voiceChannelId = null;
+                        }
+                    }
                     catch (Exception exception)
                     {
                         _logger.LogError(exception, "Playback failed for {Artist} - {Title}", item.Track.Artist, item.Track.Title);
@@ -286,7 +305,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                     _voiceChannelId = voiceChannel.Id;
                     return;
                 }
-                catch (TimeoutException exception) when (attempt < 3)
+                catch (Exception exception) when (exception is not OperationCanceledException && attempt < 3)
                 {
                     _logger.LogWarning(
                         exception,
@@ -309,6 +328,11 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                     await Task.Delay(TimeSpan.FromSeconds(attempt * 2), _lifetime.Token);
                 }
             }
+
+            throw new InvalidOperationException(
+                $"Could not join the voice channel '{voiceChannel.Name}' after 3 attempts. " +
+                "Discord may be rate limiting the bot's voice session, or the DAVE/MLS handshake " +
+                "may be failing; wait a few minutes before retrying.");
         }
 
         private async Task PlayTrackAsync(PlexTrack track, CancellationToken cancellationToken)
