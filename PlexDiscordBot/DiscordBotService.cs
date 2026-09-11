@@ -65,7 +65,27 @@ internal sealed class DiscordBotService(
         return Task.CompletedTask;
     }
 
-    private async Task OnMessageReceivedAsync(SocketMessage socketMessage)
+    private Task OnMessageReceivedAsync(SocketMessage socketMessage) =>
+        RunDetached(() => HandleMessageReceivedAsync(socketMessage), nameof(OnMessageReceivedAsync));
+
+    private Task RunDetached(Func<Task> work, string handlerName)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await work();
+            }
+            catch (Exception exception)
+            {
+                logger.LogError(exception, "Handler {HandlerName} failed", handlerName);
+            }
+        });
+
+        return Task.CompletedTask;
+    }
+
+    private async Task HandleMessageReceivedAsync(SocketMessage socketMessage)
     {
         if (socketMessage is not SocketUserMessage message
             || message.Author.IsBot
@@ -130,6 +150,9 @@ internal sealed class DiscordBotService(
                 case "nowplaying":
                     await message.Channel.SendMessageAsync(FormatNowPlaying(textChannel.Guild.Id));
                     break;
+                case "cleanup":
+                    await HandleMessageCleanupAsync(message, textChannel);
+                    break;
             }
         }
         catch (Exception exception)
@@ -153,7 +176,8 @@ internal sealed class DiscordBotService(
             `{prefix}pause` / `{prefix}resume` — pause or resume
             `{prefix}skip` — skip the current track
             `{prefix}stop` — stop and clear the queue
-            `{prefix}leave` — disconnect the bot
+            `{prefix}leave` - disconnect the bot
+            `{prefix}cleanup` - delete the bot's messages in the channel
             """;
 
         try
@@ -166,6 +190,105 @@ internal sealed class DiscordBotService(
             await sourceChannel.SendMessageAsync($"{user.Mention}, I could not send a DM. Check your server privacy settings.");
         }
     }
+
+    private async Task HandleMessageCleanupAsync(SocketUserMessage message, SocketTextChannel channel)
+    {
+        var botId = client.CurrentUser.Id;
+        var botUser = channel.Guild.GetUser(botId);
+        var permissions = botUser?.GetPermissions(channel) ?? default;
+
+        if (!permissions.ReadMessageHistory)
+        {
+            await channel.SendMessageAsync("I need the **Read Message History** permission in this channel to clean up.");
+            return;
+        }
+
+        var deleted = 0;
+        var skippedForPermissions = 0;
+
+        try
+        {
+            var messages = await channel.GetMessagesAsync(500).FlattenAsync();
+            var targets = messages
+                .Where(m => m.Id != message.Id && (m.Author.Id == botId || IsBotCommandMessage(m)))
+                .ToList();
+
+            if (!permissions.ManageMessages && targets.Any(m => m.Author.Id != botId))
+            {
+                skippedForPermissions = targets.Count(m => m.Author.Id != botId);
+                targets.RemoveAll(m => m.Author.Id != botId);
+            }
+
+            var bulkCutoff = DateTimeOffset.UtcNow.AddDays(-14).AddMinutes(1);
+            var bulk = targets.Where(m => m.CreatedAt > bulkCutoff).ToList();
+            var individual = targets.Where(m => m.CreatedAt <= bulkCutoff).ToList();
+
+            if (permissions.ManageMessages && bulk.Count > 1)
+            {
+                foreach (var batch in bulk.Chunk(100))
+                {
+                    try
+                    {
+                        await channel.DeleteMessagesAsync(batch);
+                        deleted += batch.Length;
+                    }
+                    catch (Discord.Net.HttpException exception)
+                    {
+                        logger.LogWarning(exception, "Bulk delete failed in channel {ChannelId}", channel.Id);
+                        individual.AddRange(batch);
+                    }
+                }
+            }
+            else
+            {
+                individual.AddRange(bulk);
+            }
+
+            foreach (var candidate in individual)
+            {
+                try
+                {
+                    await candidate.DeleteAsync();
+                    deleted++;
+                }
+                catch (Discord.Net.HttpException exception)
+                {
+                    logger.LogWarning(exception, "Failed to delete message {MessageId}", candidate.Id);
+                }
+            }
+        }
+        catch (Discord.Net.HttpException exception)
+        {
+            logger.LogError(exception, "Cleanup failed in channel {ChannelId}", channel.Id);
+            await channel.SendMessageAsync("I could not read this channel's history. Check my permissions.");
+            return;
+        }
+
+        var summary = deleted == 0
+            ? "No bot messages or commands were found to clean up."
+            : $"Cleaned up {deleted} message(s).";
+
+        if (skippedForPermissions > 0)
+        {
+            summary += $" Skipped {skippedForPermissions} user command(s) - I need the **Manage Messages** permission to delete other users' messages.";
+        }
+
+        var notice = await channel.SendMessageAsync(summary);
+
+        await Task.Delay(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            await notice.DeleteAsync();
+            await message.DeleteAsync();
+        }
+        catch (Discord.Net.HttpException)
+        {
+        }
+    }
+
+    private bool IsBotCommandMessage(IMessage message) =>
+        message.Content.StartsWith(_options.CommandPrefix, StringComparison.Ordinal);
 
     private Task OnReadyAsync()
     {
@@ -214,7 +337,10 @@ internal sealed class DiscordBotService(
         }
     }
 
-    private async Task OnSlashCommandExecutedAsync(SocketSlashCommand command)
+    private Task OnSlashCommandExecutedAsync(SocketSlashCommand command) =>
+        RunDetached(() => HandleSlashCommandExecutedAsync(command), nameof(OnSlashCommandExecutedAsync));
+
+    private async Task HandleSlashCommandExecutedAsync(SocketSlashCommand command)
     {
         try
         {
@@ -274,7 +400,10 @@ internal sealed class DiscordBotService(
         }
     }
 
-    private async Task OnAutocompleteExecutedAsync(SocketAutocompleteInteraction interaction)
+    private Task OnAutocompleteExecutedAsync(SocketAutocompleteInteraction interaction) =>
+        RunDetached(() => HandleAutocompleteExecutedAsync(interaction), nameof(OnAutocompleteExecutedAsync));
+
+    private async Task HandleAutocompleteExecutedAsync(SocketAutocompleteInteraction interaction)
     {
         if (interaction.Data.CommandName != "playlist" || interaction.Data.Current.Name != "query")
         {
@@ -404,7 +533,10 @@ internal sealed class DiscordBotService(
             components.Build());
     }
 
-    private async Task OnButtonExecutedAsync(SocketMessageComponent component)
+    private Task OnButtonExecutedAsync(SocketMessageComponent component) =>
+        RunDetached(() => HandleButtonInteractionAsync(component), nameof(OnButtonExecutedAsync));
+
+    private async Task HandleButtonInteractionAsync(SocketMessageComponent component)
     {
         try
         {
