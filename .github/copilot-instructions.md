@@ -25,14 +25,14 @@ The repo references a locally built Discord.Net restored from `local-packages/` 
 
 Root cause ([discord-net/Discord.Net#3281](https://github.com/discord-net/Discord.Net/issues/3281)): `DaveSessionManager` passed `_decryptors.Keys` to libdave as the recognized-user set, but decryptors are only created for remote users (from the `ClientConnect` and `Speaking` voice opcodes), never for the bot itself. libdave rejected the bot's own MLS add proposal with `Unexpected user ID in add proposal`, the MLS group never established, every frame failed to decrypt (`Malformed Frame`), and the churn ended in gateway close 4021 rate limiting.
 
-The patch adds the current user to the set passed to `ProcessProposals` and `ProcessWelcome`. Source lives at `D:\LocalGit\Discord.Net` (branch `dev`).
+The patch adds the current user to the set passed to `ProcessProposals` and `ProcessWelcome`. Source lives at `D:\LocalGit\Discord.Net`. The higher-bitrate work uses branch `feature/boosted-voice-bitrates`, based on `dev`; prior DAVE fixes remain separate uncommitted changes and must not accidentally be included in the bitrate PR.
 
 A second, unrelated upstream bug is patched in the same packages. Discord sends `VOICE_SERVER_UPDATE` with a **null endpoint** when it is reallocating the voice server, and the client is expected to wait for a follow-up event carrying the real endpoint. Discord.Net passed it straight through, so `AudioClient` built `wss://?v=8` and threw `UriFormatException: Invalid URI: The hostname could not be parsed`, which surfaced to us as a voice connect `TimeoutException`. The guard lives in `DiscordSocketClient.EventHandling.cs` (`VOICE_SERVER_UPDATE` case), with a defensive check in `AudioClient.OnConnectingAsync`.
 
 Rebuild after changing that source:
 
 ```
-dotnet pack <project> -c Release --version-suffix davefix -o <repo>/PlexDiscordBot/local-packages
+dotnet pack <project> -c Release -p:Version=3.20.1-davefix -p:PackageVersion=3.20.1-davefix -p:VersionSuffix=davefix -o <repo>/PlexDiscordBot/local-packages
 ```
 
 Because the version string does not change between rebuilds, clear the cached copies or the old assemblies will be restored:
@@ -51,6 +51,7 @@ When the fix ships upstream: delete `local-packages/` and `nuget.config`, refere
 - **Never await long work in a Discord.Net gateway handler.** Doing so triggers `A MessageReceived handler is blocking the gateway task` then `GatewayReconnectException`, causing rapid disconnect/reconnect loops. All four handlers dispatch through `RunDetached`, which fires and forgets on `Task.Run` with a try/catch that logs. Keep new handlers on that pattern.
 - **Voice session churn trips gateway close 4021** (rate limited), which persists for minutes. Avoid tight reconnect loops.
 - Caching and reusing one `IAudioClient` across tracks is correct and was never the source of voice problems.
+- The local encoder accepts up to 384,000 bps. Each track explicitly selects `IVoiceChannel.Bitrate` (not `IGuild.MaxBitrate`), capped at 384,000; channel-setting changes apply on the next track. Native Opus tone/noise checks at 64/128/256/384 kbps passed with full and split 20 ms PCM frames; the largest observed packet was 1,276 bytes, within the existing 1,500-byte pre-DAVE buffer. Live boosted-channel playback still needs validation.
 - Native libdave output is separate from `DiscordSocketClient.Log`. Register `Dave.SetLogSink`; the severity enum is in `Discord.LibDave.Binding`. Keep warnings/errors, demote routine silence messages, and never let exceptions cross the native callback boundary.
 - `RunDetached` work is tracked and drained during shutdown. Keep gateway callbacks nonblocking. Discord.Net `ConnectAsync` cannot accept cancellation; keep ownership until it completes, then honor track cancellation before announcing/streaming.
 - Search tries every artist/title boundary for up to 16 words, paginates candidates, limits concurrent searches to two, and has a 30-second overall deadline. Failed/incomplete pagination must not lead to auto-play. Validate against live Plex before claiming universal server compatibility.

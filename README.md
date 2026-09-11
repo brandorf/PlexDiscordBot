@@ -32,13 +32,15 @@ Discord requires the DAVE end-to-end encryption protocol for voice connections; 
 
 The patch adds the current user to the recognized-user set passed to `ProcessProposals` and `ProcessWelcome`.
 
+The local build also preserves the null voice-endpoint guard and raises the Opus encoder's accepted bitrate ceiling to 384,000 bits/sec. Higher-bitrate source changes are on `feature/boosted-voice-bitrates` in the separate Discord.Net checkout; keep them separate from the existing DAVE fixes when preparing an upstream PR.
+
 To rebuild the packages after changing the Discord.Net source:
 
 ```
-dotnet pack <project> -c Release --version-suffix davefix -o <path-to>/PlexDiscordBot/local-packages
+dotnet pack <project> -c Release -p:Version=3.20.1-davefix -p:PackageVersion=3.20.1-davefix -p:VersionSuffix=davefix -o <path-to>/PlexDiscordBot/local-packages
 ```
 
-Once the fix ships upstream, delete `local-packages/` and `nuget.config` and reference the official package version instead.
+When rebuilding the same package version, remove its cached copy from the NuGet global packages folder before restoring. Otherwise the bot may continue using the previous DLL. Once all required fixes ship upstream, delete `local-packages/` and `nuget.config` and reference the official package version instead.
 
 ## Discord setup
 
@@ -250,6 +252,12 @@ When Plex returns one unique high-confidence result, it is queued immediately. F
 Artist and title can appear in either order, for example `?play pink floyd sorrow` or `?play sorrow pink floyd`. Searches support up to 16 words, try all artist/title boundaries, and paginate candidate results. At most two searches run at once, with a 30-second total deadline per request. A timeout or a server that repeats pages fails the search rather than auto-playing from incomplete results. Multiple recordings may still require selection. You must remain in voice; selection buttons require the channel where the search completed.
 
 Long responses are shortened to Discord's 2,000-character limit and marked `[truncated]`.
+
+### Audio quality
+
+Each track uses the voice channel's current configured bitrate as its Opus target, up to 384,000 bits/sec. Set the channel's bitrate slider to the desired level in Discord; server boosts unlock higher settings but do not automatically raise that slider. The bot does not modify channel settings or require Manage Channels.
+
+The selected channel and encoder bitrates are logged once per track. Changes to the channel bitrate, including a boost-related reduction, are picked up when the next track starts; an already running encoder is not retuned mid-track. FFmpeg continues to supply 48 kHz stereo 16-bit PCM in Music mode. Lossless source media avoids an additional lossy source generation, but Discord output remains lossy Opus, not lossless audio. Actual variable-bitrate packet throughput can differ from the target.
 
 ### Play Plex playlists
 

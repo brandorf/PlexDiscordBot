@@ -143,6 +143,21 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         await Task.WhenAll(closing);
     }
 
+    internal static AudioOutStream CreateMusicStream(IAudioClient audioClient, IVoiceChannel voiceChannel, ILogger logger)
+    {
+        var channelBitrate = voiceChannel.Bitrate;
+        if (channelBitrate <= 0)
+        {
+            throw new InvalidOperationException("The voice channel did not provide a valid bitrate.");
+        }
+
+        var bitrate = Math.Min(channelBitrate, 384_000);
+        logger.LogInformation(
+            "Voice channel {ChannelId}: configured bitrate {ChannelBitrate} bps, Opus target {EncoderBitrate} bps (48 kHz stereo)",
+            voiceChannel.Id, channelBitrate, bitrate);
+        return audioClient.CreatePCMStream(AudioApplication.Music, bitrate: bitrate, bufferMillis: 1000);
+    }
+
     private sealed class GuildPlayer : IAsyncDisposable
     {
         private readonly string _ffmpegPath;
@@ -297,7 +312,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                         await TrySendMessageAsync(
                             item.TextChannel,
                             $"Now playing **{item.Track.Title}** - *{item.Track.Artist}* (requested by {item.RequestedBy})");
-                        await PlayTrackAsync(item.Track, trackCancellation.Token);
+                        await PlayTrackAsync(item.Track, item.VoiceChannel, trackCancellation.Token);
                     }
                     catch (OperationCanceledException) when (trackCancellation.IsCancellationRequested)
                     {
@@ -449,7 +464,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             }
         }
 
-        private async Task PlayTrackAsync(PlexTrack track, CancellationToken cancellationToken)
+        private async Task PlayTrackAsync(PlexTrack track, IVoiceChannel voiceChannel, CancellationToken cancellationToken)
         {
             using var ffmpeg = new Process
             {
@@ -481,9 +496,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             try
             {
                 errorTask = ffmpeg.StandardError.ReadToEndAsync();
-                await using var discordStream = _audioClient!.CreatePCMStream(
-                    AudioApplication.Music,
-                    bufferMillis: 1000);
+                await using var discordStream = CreateMusicStream(_audioClient!, voiceChannel, _logger);
                 var buffer = new byte[3840];
                 while (true)
                 {

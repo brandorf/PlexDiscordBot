@@ -141,6 +141,45 @@ public sealed class RegressionTests
         audio.Verify(client => client.Dispose(), Times.Once);
     }
 
+    [Theory]
+    [InlineData(64000, 64000)]
+    [InlineData(96000, 96000)]
+    [InlineData(128000, 128000)]
+    [InlineData(256000, 256000)]
+    [InlineData(384000, 384000)]
+    [InlineData(512000, 384000)]
+    public void MusicStreamUsesChannelBitrate(int channelBitrate, int expected)
+    {
+        var voice = new Mock<IVoiceChannel>();
+        voice.SetupGet(channel => channel.Bitrate).Returns(channelBitrate);
+        var audio = new Mock<IAudioClient>();
+        PlaybackManager.CreateMusicStream(audio.Object, voice.Object, NullLogger.Instance);
+        audio.Verify(client => client.CreatePCMStream(AudioApplication.Music, expected, 1000, 30), Times.Once);
+    }
+
+    [Fact]
+    public void MusicStreamRechecksBitrateForEachTrack()
+    {
+        var voice = new Mock<IVoiceChannel>();
+        voice.SetupSequence(channel => channel.Bitrate).Returns(384000).Returns(64000);
+        var audio = new Mock<IAudioClient>();
+        PlaybackManager.CreateMusicStream(audio.Object, voice.Object, NullLogger.Instance);
+        PlaybackManager.CreateMusicStream(audio.Object, voice.Object, NullLogger.Instance);
+        audio.Verify(client => client.CreatePCMStream(AudioApplication.Music, 384000, 1000, 30), Times.Once);
+        audio.Verify(client => client.CreatePCMStream(AudioApplication.Music, 64000, 1000, 30), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void MusicStreamRejectsMissingBitrate(int bitrate)
+    {
+        var voice = new Mock<IVoiceChannel>();
+        voice.SetupGet(channel => channel.Bitrate).Returns(bitrate);
+        Assert.Throws<InvalidOperationException>(() => PlaybackManager.CreateMusicStream(
+            Mock.Of<IAudioClient>(), voice.Object, NullLogger.Instance));
+    }
+
     private sealed class BrokenPageHandler(bool repeat) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
