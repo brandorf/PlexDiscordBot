@@ -207,7 +207,8 @@ On Windows PowerShell, use:
 
 Edit `.env`, then build and start the bot:
 
-    docker compose up --build -d
+    docker compose pull
+    docker compose up -d
 
 Follow the startup and playback logs:
 
@@ -217,9 +218,10 @@ Stop and remove the container:
 
     docker compose down
 
-After pulling application updates, rebuild and restart it:
+After pulling application updates, pull the new image and restart it:
 
-    docker compose up --build -d
+    docker compose pull
+    docker compose up -d
 
 If Plex runs on the same Linux Docker host but outside the Compose network, use the host's LAN address or another address routable from the container. Do not use `localhost`; inside the container, `localhost` refers to the bot container rather than the Plex server.
 

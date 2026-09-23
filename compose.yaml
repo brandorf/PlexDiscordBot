@@ -1,6 +1,6 @@
 services:
   plex-discord-bot:
-    build: .
+    image: ghcr.io/brandorf/plexdiscordbot:latest
     restart: unless-stopped
     environment:
       DiscordToken: ${DISCORD_TOKEN}
