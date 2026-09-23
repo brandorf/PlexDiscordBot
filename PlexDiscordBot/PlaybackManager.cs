@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using Discord;
 using Discord.Audio;
 using Discord.WebSocket;
@@ -54,7 +55,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (!_players.TryGetValue(guildId, out var slot))
             {
-                slot = new PlayerSlot(new GuildPlayer(options.Value.FfmpegPath, IdleTimeout, logger));
+                slot = new PlayerSlot(new GuildPlayer(options.Value.FfmpegPath, options.Value.VolumePercent, IdleTimeout, logger));
                 _players.Add(guildId, slot);
             }
 
@@ -158,9 +159,28 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         return audioClient.CreatePCMStream(AudioApplication.Music, bitrate: bitrate, bufferMillis: 1000);
     }
 
+    internal static IReadOnlyList<string> BuildFfmpegArguments(string streamUrl, int volumePercent)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(volumePercent);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(volumePercent, 100);
+        var arguments = new List<string>
+        {
+            "-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-i", streamUrl,
+            "-vn", "-ac", "2", "-ar", "48000"
+        };
+        if (volumePercent != 100)
+        {
+            arguments.Add("-af");
+            arguments.Add("volume=" + (volumePercent / 100m).ToString(CultureInfo.InvariantCulture));
+        }
+        arguments.AddRange(["-f", "s16le", "pipe:1"]);
+        return arguments;
+    }
+
     private sealed class GuildPlayer : IAsyncDisposable
     {
         private readonly string _ffmpegPath;
+        private readonly int _volumePercent;
         private readonly TimeSpan? _idleTimeout;
         private readonly ILogger _logger;
         private readonly ConcurrentQueue<QueuedTrack> _queue = new();
@@ -171,13 +191,15 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         private readonly Task _worker;
         private CancellationTokenSource? _trackCancellation;
         private IAudioClient? _audioClient;
+        private IVoiceChannel? _voiceChannel;
         private ulong? _voiceChannelId;
         private QueuedTrack? _current;
         private bool _paused;
 
-        public GuildPlayer(string ffmpegPath, TimeSpan? idleTimeout, ILogger logger)
+        public GuildPlayer(string ffmpegPath, int volumePercent, TimeSpan? idleTimeout, ILogger logger)
         {
             _ffmpegPath = ffmpegPath;
+            _volumePercent = volumePercent;
             _idleTimeout = idleTimeout;
             _logger = logger;
             _worker = Task.Run(PlayQueueAsync);
@@ -372,7 +394,15 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                 return true;
             }
 
-            await DisconnectIdleAsync(idleTimeout);
+            try
+            {
+                await DisconnectIdleAsync(idleTimeout);
+            }
+            catch (Exception exception)
+            {
+                _logger.LogWarning(exception, "Idle voice disconnect failed; will retry after the idle timeout");
+                return false;
+            }
 
             // The signal was not consumed, so keep waiting for the next track.
             await _queueSignal.WaitAsync(_lifetime.Token);
@@ -389,25 +419,19 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
         private async Task DisconnectAsync()
         {
-            var audioClient = _audioClient;
-            _audioClient = null;
-            _voiceChannelId = null;
-            if (audioClient is null)
+            var voiceChannel = _voiceChannel;
+            if (voiceChannel is null)
             {
                 return;
             }
-            try
-            {
-                await audioClient.StopAsync();
-            }
-            catch (Exception exception)
-            {
-                _logger.LogDebug(exception, "Failed to cleanly stop the idle voice connection");
-            }
-            finally
-            {
-                audioClient.Dispose();
-            }
+
+            // The channel owns the audio client and clears the guild's voice state on disconnect.
+            // AudioClient.StopAsync only signals cancellation in the patched Discord.Net build.
+            await voiceChannel.DisconnectAsync();
+            _audioClient = null;
+            _voiceChannel = null;
+            _voiceChannelId = null;
+            _logger.LogInformation("Left voice channel {ChannelId}", voiceChannel.Id);
         }
 
         private async Task EnsureConnectedAsync(IVoiceChannel voiceChannel, CancellationToken cancellationToken)
@@ -429,6 +453,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                 {
                     // Discord.Net cannot cancel ConnectAsync. Keep ownership until it finishes.
                     _audioClient = await voiceChannel.ConnectAsync(selfDeaf: true);
+                    _voiceChannel = voiceChannel;
                     _voiceChannelId = voiceChannel.Id;
                     cancellationToken.ThrowIfCancellationRequested();
                     return;
@@ -478,11 +503,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                 }
             };
 
-            foreach (var argument in new[]
-            {
-                "-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-i", track.StreamUrl,
-                "-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"
-            })
+            foreach (var argument in BuildFfmpegArguments(track.StreamUrl, _volumePercent))
             {
                 ffmpeg.StartInfo.ArgumentList.Add(argument);
             }

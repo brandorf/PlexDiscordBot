@@ -118,7 +118,7 @@ internal sealed class DiscordBotService(
             LogSeverity.Debug => LogLevel.Debug,
             _ => LogLevel.Information
         };
-        logger.Log(level, message.Exception, "Discord: {Message}", message.Message);
+        logger.Log(level, message.Exception, "Discord [{Source}]: {Message}", message.Source, message.Message);
         return Task.CompletedTask;
     }
 

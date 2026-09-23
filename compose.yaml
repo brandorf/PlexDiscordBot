@@ -10,4 +10,5 @@ services:
       PlexMusicSectionId: ${PLEX_MUSIC_SECTION_ID:-}
       CommandPrefix: "${COMMAND_PREFIX:-?}"
       IdleDisconnectSeconds: ${IDLE_DISCONNECT_SECONDS:-300}
+      VolumePercent: ${VOLUME_PERCENT:-50}
       FfmpegPath: ffmpeg

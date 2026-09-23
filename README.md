@@ -158,7 +158,8 @@ Edit `PlexDiscordBot/botsettings.json` for local testing:
       "PlexToken": "your-plex-token",
       "PlexMusicSectionId": "4",
       "CommandPrefix": "?",
-      "FfmpegPath": "ffmpeg"
+      "FfmpegPath": "ffmpeg",
+      "VolumePercent": 50
     }
 
 Use `null` for optional settings such as `DiscordGuildId` and `PlexMusicSectionId` when they are not needed. Never enter real credentials in `botsettings.example.json`.
@@ -173,6 +174,7 @@ For Docker Compose, copy `.env.example` to `.env` and configure these values:
 | `PLEX_TOKEN` | Yes | Plex authentication token with music-library access |
 | `PLEX_MUSIC_SECTION_ID` | No | Numeric key of the Plex music library |
 | `COMMAND_PREFIX` | No | Prefix for implicit text commands; defaults to `?` |
+| `VOLUME_PERCENT` | No | Output volume from `0` to `100`; defaults to `50`. `0` mutes; `100` preserves the previous source volume. Restart the bot after changing it |
 | `IDLE_DISCONNECT_SECONDS` | No | Seconds to stay in a voice channel with nothing playing before leaving; defaults to `300`. Set to `0` to stay connected indefinitely |
 
 A complete Docker `.env` file resembles:
@@ -184,6 +186,9 @@ A complete Docker `.env` file resembles:
     PLEX_MUSIC_SECTION_ID=4
     COMMAND_PREFIX=?
     IDLE_DISCONNECT_SECONDS=300
+    VOLUME_PERCENT=50
+
+Volume scales audio amplitude before Opus encoding; 50% is approximately -6 dB, not necessarily half the perceived loudness. It does not change the channel bitrate. This is a startup setting, not a chat command. For Compose, recreate the container after editing `.env` with `docker compose up -d`; a plain container restart does not reload its environment.
 
 The live `.env` and `PlexDiscordBot/botsettings.json` files are excluded from Git and the Docker build context. The JSON file is copied into local debug output but is explicitly excluded from publish output.
 

@@ -1,4 +1,6 @@
-{
+docker stop PlexDiscordBot_1
+docker compose up --build -ddocker stop PlexDiscordBot_1
+docker compose up --build -d{
   "DiscordToken": "replace-with-discord-bot-token",
   "DiscordGuildId": null,
   "PlexBaseUrl": "http://your-plex-server:32400",
@@ -6,5 +8,6 @@
   "PlexMusicSectionId": null,
   "CommandPrefix": "?",
   "FfmpegPath": "ffmpeg",
-  "IdleDisconnectSeconds": 300
+  "IdleDisconnectSeconds": 300,
+  "VolumePercent": 50
 }

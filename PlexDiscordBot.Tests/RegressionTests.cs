@@ -138,7 +138,8 @@ public sealed class RegressionTests
         Assert.True(await leaving.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Null(manager.GetStatus(1));
         voice.Verify(channel => channel.ConnectAsync(It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<bool>()), Times.Once);
-        audio.Verify(client => client.Dispose(), Times.Once);
+        voice.Verify(channel => channel.DisconnectAsync(), Times.Once);
+        audio.Verify(client => client.Dispose(), Times.Never);
     }
 
     [Theory]

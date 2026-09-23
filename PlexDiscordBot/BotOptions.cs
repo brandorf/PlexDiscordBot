@@ -23,6 +23,9 @@ internal sealed class BotOptions
     [Required]
     public string FfmpegPath { get; init; } = "ffmpeg";
 
+    [Range(0, 100)]
+    public int VolumePercent { get; init; } = 50;
+
     /// <summary>
     ///     How long the bot stays in a voice channel with nothing playing and an empty queue
     ///     before disconnecting. Set to zero or -1 to stay connected indefinitely.
