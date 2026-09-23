@@ -11,4 +11,5 @@ services:
       CommandPrefix: "${COMMAND_PREFIX:-?}"
       IdleDisconnectSeconds: ${IDLE_DISCONNECT_SECONDS:-300}
       VolumePercent: ${VOLUME_PERCENT:-50}
+      AudioNormalization: ${AUDIO_NORMALIZATION:-Off}
       FfmpegPath: ffmpeg

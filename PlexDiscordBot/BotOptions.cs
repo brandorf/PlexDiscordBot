@@ -26,6 +26,9 @@ internal sealed class BotOptions
     [Range(0, 100)]
     public int VolumePercent { get; init; } = 50;
 
+    [AllowedValues("Off", "Loudness")]
+    public string AudioNormalization { get; init; } = "Off";
+
     /// <summary>
     ///     How long the bot stays in a voice channel with nothing playing and an empty queue
     ///     before disconnecting. Set to zero or -1 to stay connected indefinitely.

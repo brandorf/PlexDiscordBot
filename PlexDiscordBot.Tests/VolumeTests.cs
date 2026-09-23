@@ -45,6 +45,21 @@ public sealed class VolumeTests
         }, PlaybackManager.BuildFfmpegArguments(url, 100));
     }
 
+    [Fact]
+    public void LoudnessNormalizationCanBeCombinedWithVolume()
+    {
+        var arguments = PlaybackManager.BuildFfmpegArguments("http://plex.test/track", 50, "Loudness").ToList();
+
+        Assert.Equal("loudnorm=I=-16:LRA=11:TP=-1.5,volume=0.5", arguments[arguments.IndexOf("-af") + 1]);
+    }
+
+    [Fact]
+    public void UnknownAudioNormalizationIsRejected()
+    {
+        Assert.Throws<ArgumentException>(() => PlaybackManager.BuildFfmpegArguments(
+            "http://plex.test/track", 100, "Unknown"));
+    }
+
     [Theory]
     [InlineData(-1, false)]
     [InlineData(0, true)]

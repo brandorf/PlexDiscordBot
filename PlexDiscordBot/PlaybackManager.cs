@@ -55,7 +55,12 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (!_players.TryGetValue(guildId, out var slot))
             {
-                slot = new PlayerSlot(new GuildPlayer(options.Value.FfmpegPath, options.Value.VolumePercent, IdleTimeout, logger));
+                slot = new PlayerSlot(new GuildPlayer(
+                    options.Value.FfmpegPath,
+                    options.Value.VolumePercent,
+                    options.Value.AudioNormalization,
+                    IdleTimeout,
+                    logger));
                 _players.Add(guildId, slot);
             }
 
@@ -159,19 +164,37 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         return audioClient.CreatePCMStream(AudioApplication.Music, bitrate: bitrate, bufferMillis: 1000);
     }
 
-    internal static IReadOnlyList<string> BuildFfmpegArguments(string streamUrl, int volumePercent)
+    internal static IReadOnlyList<string> BuildFfmpegArguments(
+        string streamUrl,
+        int volumePercent,
+        string audioNormalization = "Off")
     {
         ArgumentOutOfRangeException.ThrowIfNegative(volumePercent);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(volumePercent, 100);
+        if (!string.Equals(audioNormalization, "Off", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(audioNormalization, "Loudness", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Audio normalization must be Off or Loudness.", nameof(audioNormalization));
+        }
+
         var arguments = new List<string>
         {
             "-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-i", streamUrl,
             "-vn", "-ac", "2", "-ar", "48000"
         };
+        var filters = new List<string>();
+        if (string.Equals(audioNormalization, "Loudness", StringComparison.OrdinalIgnoreCase))
+        {
+            filters.Add("loudnorm=I=-16:LRA=11:TP=-1.5");
+        }
         if (volumePercent != 100)
         {
+            filters.Add("volume=" + (volumePercent / 100m).ToString(CultureInfo.InvariantCulture));
+        }
+        if (filters.Count > 0)
+        {
             arguments.Add("-af");
-            arguments.Add("volume=" + (volumePercent / 100m).ToString(CultureInfo.InvariantCulture));
+            arguments.Add(string.Join(',', filters));
         }
         arguments.AddRange(["-f", "s16le", "pipe:1"]);
         return arguments;
@@ -181,6 +204,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
     {
         private readonly string _ffmpegPath;
         private readonly int _volumePercent;
+        private readonly string _audioNormalization;
         private readonly TimeSpan? _idleTimeout;
         private readonly ILogger _logger;
         private readonly ConcurrentQueue<QueuedTrack> _queue = new();
@@ -196,10 +220,16 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         private QueuedTrack? _current;
         private bool _paused;
 
-        public GuildPlayer(string ffmpegPath, int volumePercent, TimeSpan? idleTimeout, ILogger logger)
+        public GuildPlayer(
+            string ffmpegPath,
+            int volumePercent,
+            string audioNormalization,
+            TimeSpan? idleTimeout,
+            ILogger logger)
         {
             _ffmpegPath = ffmpegPath;
             _volumePercent = volumePercent;
+            _audioNormalization = audioNormalization;
             _idleTimeout = idleTimeout;
             _logger = logger;
             _worker = Task.Run(PlayQueueAsync);
@@ -503,7 +533,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                 }
             };
 
-            foreach (var argument in BuildFfmpegArguments(track.StreamUrl, _volumePercent))
+            foreach (var argument in BuildFfmpegArguments(track.StreamUrl, _volumePercent, _audioNormalization))
             {
                 ffmpeg.StartInfo.ArgumentList.Add(argument);
             }

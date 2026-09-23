@@ -9,5 +9,6 @@ docker compose up --build -d{
   "CommandPrefix": "?",
   "FfmpegPath": "ffmpeg",
   "IdleDisconnectSeconds": 300,
-  "VolumePercent": 50
+  "VolumePercent": 50,
+  "AudioNormalization": "Off"
 }

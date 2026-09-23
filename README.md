@@ -159,7 +159,8 @@ Edit `PlexDiscordBot/botsettings.json` for local testing:
       "PlexMusicSectionId": "4",
       "CommandPrefix": "?",
       "FfmpegPath": "ffmpeg",
-      "VolumePercent": 50
+    "VolumePercent": 50,
+    "AudioNormalization": "Off"
     }
 
 Use `null` for optional settings such as `DiscordGuildId` and `PlexMusicSectionId` when they are not needed. Never enter real credentials in `botsettings.example.json`.
@@ -175,6 +176,7 @@ For Docker Compose, copy `.env.example` to `.env` and configure these values:
 | `PLEX_MUSIC_SECTION_ID` | No | Numeric key of the Plex music library |
 | `COMMAND_PREFIX` | No | Prefix for implicit text commands; defaults to `?` |
 | `VOLUME_PERCENT` | No | Output volume from `0` to `100`; defaults to `50`. `0` mutes; `100` preserves the previous source volume. Restart the bot after changing it |
+| `AUDIO_NORMALIZATION` | No | Set to `Loudness` to apply one-pass EBU R128 normalization (`-16 LUFS`, `-1.5 dBTP`); defaults to `Off`. It reduces track-to-track variance but can adapt briefly at the start of each track |
 | `IDLE_DISCONNECT_SECONDS` | No | Seconds to stay in a voice channel with nothing playing before leaving; defaults to `300`. Set to `0` to stay connected indefinitely |
 
 A complete Docker `.env` file resembles:
@@ -187,8 +189,9 @@ A complete Docker `.env` file resembles:
     COMMAND_PREFIX=?
     IDLE_DISCONNECT_SECONDS=300
     VOLUME_PERCENT=50
+    AUDIO_NORMALIZATION=Off
 
-Volume scales audio amplitude before Opus encoding; 50% is approximately -6 dB, not necessarily half the perceived loudness. It does not change the channel bitrate. This is a startup setting, not a chat command. For Compose, recreate the container after editing `.env` with `docker compose up -d`; a plain container restart does not reload its environment.
+Volume scales audio amplitude before Opus encoding; 50% is approximately -6 dB, not necessarily half the perceived loudness. Audio normalization can be enabled with `AUDIO_NORMALIZATION=Loudness` when consistent perceived loudness matters more than preserving each track's original dynamics. It does not change the channel bitrate. These are startup settings, not chat commands. For Compose, recreate the container after editing `.env` with `docker compose up -d`; a plain container restart does not reload its environment.
 
 The live `.env` and `PlexDiscordBot/botsettings.json` files are excluded from Git and the Docker build context. The JSON file is copied into local debug output but is explicitly excluded from publish output.
 
