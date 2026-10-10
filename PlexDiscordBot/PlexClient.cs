@@ -8,6 +8,9 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
 {
     private const int PageSize = 100;
     private const int MaxSearchWords = 16;
+    private const int MaxFragmentPages = 5;
+    private const int MaxParallelTermSearches = 4;
+    private const double AutoPlayConfidence = 0.93;
     private readonly SemaphoreSlim _searchLock = new(2, 2);
     private readonly BotOptions _options = options.Value;
     private readonly SemaphoreSlim _playlistCacheLock = new(1, 1);
@@ -49,13 +52,22 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
-            var candidates = new Dictionary<string, PlexTrack>();
-            foreach (var term in searchTerms)
-            {
-                foreach (var track in await SearchRawAsync(term, cancellationToken))
+            var results = new (IReadOnlyList<PlexTrack> Tracks, bool Complete)[searchTerms.Length];
+            await Parallel.ForEachAsync(
+                Enumerable.Range(0, searchTerms.Length),
+                new ParallelOptions { MaxDegreeOfParallelism = MaxParallelTermSearches, CancellationToken = cancellationToken },
+                async (index, token) =>
                 {
-                    candidates.TryAdd(track.StreamUrl, track);
-                }
+                    // Fragments like "me" can match most of a library; the full query is never capped.
+                    var maxPages = index == 0 ? (int?)null : MaxFragmentPages;
+                    results[index] = await SearchRawAsync(searchTerms[index], maxPages, token);
+                });
+
+            var candidates = new Dictionary<string, PlexTrack>();
+            var truncated = results.Any(result => !result.Complete);
+            foreach (var track in results.SelectMany(result => result.Tracks))
+            {
+                candidates.TryAdd(track.StreamUrl, track);
             }
             var normalizedInterpretations = interpretations.Select(item => new QueryInterpretation(
                 item.ArtistText is null ? null : Normalize(item.ArtistText), Normalize(item.TitleText))).ToArray();
@@ -69,11 +81,16 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
                     Album = Normalize(track.Album),
                     PlexOrder = index
                 })
-                .Select(result => new
+                .Select(result =>
                 {
-                    Match = new PlexTrackMatch(result.Track, normalizedInterpretations.Max(interpretation =>
-                        CalculateConfidence(interpretation, result.Title, result.Artist, result.Album))),
-                    result.PlexOrder
+                    var confidence = normalizedInterpretations.Max(interpretation =>
+                        CalculateConfidence(interpretation, result.Title, result.Artist, result.Album));
+                    // Truncated results could hide a competing match, so never auto-play.
+                    if (truncated)
+                    {
+                        confidence = Math.Min(confidence, AutoPlayConfidence - 0.01);
+                    }
+                    return new { Match = new PlexTrackMatch(result.Track, confidence), result.PlexOrder };
                 })
                 .Where(result => result.Match.Confidence > 0)
                 .OrderByDescending(result => result.Match.Confidence)
@@ -88,8 +105,9 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
         }
     }
 
-    private async Task<IReadOnlyList<PlexTrack>> SearchRawAsync(
+    private async Task<(IReadOnlyList<PlexTrack> Tracks, bool Complete)> SearchRawAsync(
         string query,
+        int? maxPages,
         CancellationToken cancellationToken)
     {
         var searchPath = string.IsNullOrWhiteSpace(_options.PlexMusicSectionId)
@@ -112,7 +130,11 @@ internal sealed class PlexClient(HttpClient httpClient, IOptions<BotOptions> opt
             tracks.AddRange(page.Select(ParseTrack).OfType<PlexTrack>());
             if (!HasNextPage(document, start, page.Length))
             {
-                return tracks;
+                return (tracks, true);
+            }
+            if (seen.Count >= maxPages)
+            {
+                return (tracks, false);
             }
             start += page.Length;
         }

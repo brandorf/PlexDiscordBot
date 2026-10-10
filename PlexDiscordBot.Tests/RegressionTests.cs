@@ -208,8 +208,11 @@ public sealed class RegressionTests
                 .Select(item => item.Split('=', 2)).ToDictionary(item => item[0], item => Uri.UnescapeDataString(item[1]));
             var term = query["query"];
             var start = int.Parse(request.Headers.GetValues("X-Plex-Container-Start").Single());
-            Terms.Add(term);
-            Starts.Add(start);
+            lock (Terms)
+            {
+                Terms.Add(term);
+                Starts.Add(start);
+            }
             var root = new XElement("MediaContainer", new XAttribute("size", 0));
             if (string.Equals(term, title, StringComparison.OrdinalIgnoreCase))
             {
