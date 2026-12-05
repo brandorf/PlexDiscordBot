@@ -23,6 +23,9 @@ internal sealed class BotOptions
     [Required]
     public string FfmpegPath { get; init; } = "ffmpeg";
 
+    [Required]
+    public string YtDlpPath { get; init; } = "yt-dlp";
+
     [Range(0, 100)]
     public int VolumePercent { get; init; } = 50;
 

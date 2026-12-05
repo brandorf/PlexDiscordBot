@@ -1,6 +1,6 @@
 # Plex Discord Bot
 
-A .NET 8 Discord music bot that searches a Plex music library and streams tracks into Discord voice through FFmpeg.
+A .NET 8 Discord music bot that searches a Plex music library (or plays YouTube links and searches) and streams tracks into Discord voice through FFmpeg.
 
 The bot uses Plex for search and media access, so the Plex library does not need to be mounted into the bot container. Playback queues and voice connections are isolated per Discord server.
 
@@ -22,7 +22,7 @@ The bot does not download from YouTube or require direct access to the media fil
 - Docker with Docker Compose for the recommended deployment method
 - Network access from the bot container to both Plex and Discord
 
-For local development without Docker, install the .NET 8 SDK and FFmpeg.
+For local development without Docker, install the .NET 8 SDK, FFmpeg, and (for YouTube playback) [yt-dlp](https://github.com/yt-dlp/yt-dlp) on your `PATH` or via `YT_DLP_PATH`. The Docker image bundles a pinned yt-dlp release (`YTDLP_VERSION` build argument); rebuild with a newer version if YouTube changes break extraction.
 
 ## Patched Discord.Net dependency
 
@@ -159,6 +159,7 @@ Edit `PlexDiscordBot/botsettings.json` for local testing:
       "PlexMusicSectionId": "4",
       "CommandPrefix": "?",
       "FfmpegPath": "ffmpeg",
+      "YtDlpPath": "yt-dlp",
     "VolumePercent": 50,
     "AudioNormalization": "Off"
     }
@@ -175,6 +176,7 @@ For Docker Compose, copy `.env.example` to `.env` and configure these values:
 | `PLEX_TOKEN` | Yes | Plex authentication token with music-library access |
 | `PLEX_MUSIC_SECTION_ID` | No | Numeric key of the Plex music library |
 | `COMMAND_PREFIX` | No | Prefix for implicit text commands; defaults to `?` |
+| `YT_DLP_PATH` | No | Path to the yt-dlp executable used for YouTube playback; defaults to `yt-dlp` |
 | `VOLUME_PERCENT` | No | Output volume from `0` to `100`; defaults to `50`. `0` mutes; `100` preserves the previous source volume. Restart the bot after changing it |
 | `AUDIO_NORMALIZATION` | No | Set to `Loudness` to apply one-pass EBU R128 normalization (`-16 LUFS`, `-1.5 dBTP`); defaults to `Off`. It reduces track-to-track variance but can adapt briefly at the start of each track |
 | `IDLE_DISCONNECT_SECONDS` | No | Seconds to stay in a voice channel with nothing playing before leaving; defaults to `300`. Set to `0` to stay connected indefinitely |
@@ -260,6 +262,17 @@ Native slash commands remain available, using Discord's required named-option sy
 When Plex returns one unique high-confidence result, it is queued immediately. For an ambiguous search, the bot displays up to five choices as numbered buttons. Only the user who started the search can select a result, and the choices expire after two minutes.
 
 Artist and title can appear in either order, for example `?play pink floyd sorrow` or `?play sorrow pink floyd`. Searches support up to 16 words, try all artist/title boundaries, and paginate candidate results. At most two searches run at once, with a 30-second total deadline per request. A timeout or a server that repeats pages fails the search rather than auto-playing from incomplete results. Multiple recordings may still require selection. You must remain in voice; selection buttons require the channel where the search completed.
+
+### Play from YouTube
+
+Paste a YouTube link to `play`, or search YouTube with `youtube`:
+
+    ?play https://www.youtube.com/watch?v=dQw4w9WgXcQ
+    /play query:https://youtu.be/dQw4w9WgXcQ
+    ?youtube never gonna give you up
+    /youtube query:never gonna give you up
+
+A URL is queued immediately; a search shows up to five choices as buttons. Only single videos are played (playlist links play just the linked video). Tracks share the same queue as Plex tracks. The bot resolves the YouTube stream just before playback because those URLs expire, and it requires yt-dlp and FFmpeg. Only use this where it complies with YouTube's terms of service.
 
 Long responses are shortened to Discord's 2,000-character limit and marked `[truncated]`.
 

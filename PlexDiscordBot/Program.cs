@@ -22,6 +22,7 @@ var environmentAliases = new Dictionary<string, string?>
     [nameof(BotOptions.PlexMusicSectionId)] = Environment.GetEnvironmentVariable("PLEX_MUSIC_SECTION_ID"),
     [nameof(BotOptions.CommandPrefix)] = Environment.GetEnvironmentVariable("COMMAND_PREFIX"),
     [nameof(BotOptions.FfmpegPath)] = Environment.GetEnvironmentVariable("FFMPEG_PATH"),
+    [nameof(BotOptions.YtDlpPath)] = Environment.GetEnvironmentVariable("YT_DLP_PATH"),
     [nameof(BotOptions.VolumePercent)] = Environment.GetEnvironmentVariable("VOLUME_PERCENT"),
     [nameof(BotOptions.AudioNormalization)] = Environment.GetEnvironmentVariable("AUDIO_NORMALIZATION"),
     [nameof(BotOptions.IdleDisconnectSeconds)] = Environment.GetEnvironmentVariable("IDLE_DISCONNECT_SECONDS")
@@ -57,6 +58,7 @@ builder.Services.AddHttpClient<PlexClient>((services, client) =>
     client.DefaultRequestHeaders.Add("X-Plex-Version", "1.0.0");
     client.Timeout = TimeSpan.FromSeconds(30);
 });
+builder.Services.AddSingleton<YtDlpClient>();
 builder.Services.AddSingleton<PlaybackManager>();
 builder.Services.AddHostedService<DiscordBotService>();
 

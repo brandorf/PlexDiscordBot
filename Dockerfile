@@ -17,6 +17,24 @@ RUN set -eux; \
     unzip -j /tmp/libdave.zip 'lib/libdave.so' -d /libdave; \
     rm /tmp/libdave.zip
 
+# yt-dlp resolves YouTube URLs/searches to audio stream URLs. The standalone
+# binary bundles its own Python runtime; pin the release for reproducible builds.
+FROM debian:bookworm-slim AS ytdlp
+ARG YTDLP_VERSION=2025.11.12
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+        amd64) asset=yt-dlp_linux ;; \
+        arm64) asset=yt-dlp_linux_aarch64 ;; \
+        *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /yt-dlp \
+        "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/${asset}"; \
+    chmod 0755 /yt-dlp
+
 FROM mcr.microsoft.com/dotnet/runtime:8.0-noble AS base
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg libopus-dev libsodium-dev ca-certificates \
@@ -30,6 +48,7 @@ COPY --from=libdave /libdave/libdave.so /usr/local/lib/libdave.so
 RUN chmod 0755 /usr/local/lib/libdave.so \
     && ln -s /usr/local/lib/libdave.so /usr/local/lib/libdave \
     && ldconfig
+COPY --from=ytdlp /yt-dlp /usr/local/bin/yt-dlp
 ENV LD_LIBRARY_PATH=/usr/local/lib
 WORKDIR /app
 USER $APP_UID

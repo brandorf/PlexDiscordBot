@@ -10,6 +10,7 @@ namespace PlexDiscordBot;
 internal sealed class DiscordBotService(
     DiscordSocketClient client,
     PlexClient plexClient,
+    YtDlpClient ytDlpClient,
     PlaybackManager playbackManager,
     IOptions<BotOptions> options,
     ILogger<DiscordBotService> logger) : BackgroundService
@@ -191,6 +192,9 @@ internal sealed class DiscordBotService(
                 case "play":
                     await HandleMessagePlayAsync(message, user, arguments);
                     break;
+                case "youtube":
+                    await HandleMessagePlayAsync(message, user, arguments, youtubeOnly: true);
+                    break;
                 case "playlist":
                     await HandleMessagePlaylistAsync(message, user, arguments);
                     break;
@@ -242,7 +246,8 @@ internal sealed class DiscordBotService(
         var prefix = _options.CommandPrefix;
         var help = $"""
             **Plex music bot commands**
-            `{prefix}play <song, artist, or album>` - search for a track
+            `{prefix}play <song, artist, or album>` - search Plex (a YouTube URL plays from YouTube)
+            `{prefix}youtube <search or URL>` - search YouTube
             `{prefix}playlist` - list Plex playlists
             `{prefix}playlist <name>` - play a Plex playlist
             `{prefix}playlist --shuffle <name>` - shuffle and play a playlist
@@ -373,7 +378,7 @@ internal sealed class DiscordBotService(
             return false;
         }
         var command = content[prefix.Length..].Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-        return command?.ToLowerInvariant() is "help" or "play" or "playlist" or "skip" or "pause"
+        return command?.ToLowerInvariant() is "help" or "play" or "youtube" or "playlist" or "skip" or "pause"
             or "resume" or "stop" or "leave" or "queue" or "nowplaying" or "cleanup";
     }
 
@@ -434,6 +439,9 @@ internal sealed class DiscordBotService(
             {
                 case "play":
                     await HandlePlayAsync(command);
+                    break;
+                case "youtube":
+                    await HandlePlayAsync(command, youtubeOnly: true);
                     break;
                 case "skip":
                     await RespondAsync(command, playbackManager.Skip(GetGuildId(command))
@@ -518,7 +526,7 @@ internal sealed class DiscordBotService(
         }
     }
 
-    private async Task HandlePlayAsync(SocketSlashCommand command)
+    private async Task HandlePlayAsync(SocketSlashCommand command, bool youtubeOnly = false)
     {
         if (command.User is not SocketGuildUser user || user.VoiceChannel is null)
         {
@@ -542,10 +550,11 @@ internal sealed class DiscordBotService(
             {
                 message.Content = SafeText.Message(content);
                 message.Components = components;
-            }));
+            }),
+            youtubeOnly);
     }
 
-    private async Task HandleMessagePlayAsync(SocketUserMessage message, SocketGuildUser user, string query)
+    private async Task HandleMessagePlayAsync(SocketUserMessage message, SocketGuildUser user, string query, bool youtubeOnly = false)
     {
         if (user.VoiceChannel is null)
         {
@@ -555,7 +564,7 @@ internal sealed class DiscordBotService(
 
         if (string.IsNullOrWhiteSpace(query))
         {
-            await message.Channel.SendMessageAsync($"Usage: `{_options.CommandPrefix}play <song, artist, or album>`");
+            await message.Channel.SendMessageAsync($"Usage: `{_options.CommandPrefix}{(youtubeOnly ? "youtube <search or URL>" : "play <song, artist, album, or YouTube URL>")}`");
             return;
         }
 
@@ -563,16 +572,40 @@ internal sealed class DiscordBotService(
             query,
             user,
             message.Channel,
-            async (content, components) => await message.Channel.SendMessageAsync(SafeText.Message(content), components: components, allowedMentions: AllowedMentions.None));
+            async (content, components) => await message.Channel.SendMessageAsync(SafeText.Message(content), components: components, allowedMentions: AllowedMentions.None),
+            youtubeOnly);
     }
 
     private async Task SearchAndRespondAsync(
         string query,
         SocketGuildUser user,
         IMessageChannel channel,
-        Func<string, MessageComponent?, Task> respondAsync)
+        Func<string, MessageComponent?, Task> respondAsync,
+        bool youtubeOnly = false)
     {
-        var matches = await plexClient.SearchTracksAsync(query, _shutdown.Token);
+        IReadOnlyList<PlexTrackMatch> matches;
+        var isYouTubeUrl = YtDlpClient.TryParseYouTubeUrl(query, out var youtubeUrl);
+        if (youtubeOnly || isYouTubeUrl)
+        {
+            try
+            {
+                var tracks = isYouTubeUrl
+                    ? (await ytDlpClient.GetTrackAsync(youtubeUrl!, _shutdown.Token)) is { } single ? [single] : []
+                    : await ytDlpClient.SearchAsync(query, _shutdown.Token);
+                matches = tracks.Select(track => new PlexTrackMatch(track, isYouTubeUrl ? 1.0 : 0.0)).ToArray();
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or TimeoutException)
+            {
+                logger.LogWarning(exception, "YouTube lookup failed for {Query}", query);
+                await respondAsync("YouTube lookup failed. Check the bot logs and that yt-dlp is installed.", null);
+                return;
+            }
+        }
+        else
+        {
+            matches = await plexClient.SearchTracksAsync(query, _shutdown.Token);
+        }
+
         var voiceChannel = user.VoiceChannel;
         if (voiceChannel is null)
         {
@@ -581,7 +614,7 @@ internal sealed class DiscordBotService(
         }
         if (matches.Count == 0)
         {
-            await respondAsync($"No playable Plex track matched `{query}`.", null);
+            await respondAsync(youtubeOnly || isYouTubeUrl ? $"No YouTube video matched `{query}`." : $"No playable Plex track matched `{query}`.", null);
             return;
         }
 
@@ -886,8 +919,13 @@ internal sealed class DiscordBotService(
     [
         new SlashCommandBuilder()
             .WithName("play")
-            .WithDescription("Search Plex and play or queue the best matching track")
-            .AddOption("query", ApplicationCommandOptionType.String, "Song, album, or artist", isRequired: true)
+            .WithDescription("Search Plex (or play a YouTube URL) and play or queue the best matching track")
+            .AddOption("query", ApplicationCommandOptionType.String, "Song, album, artist, or YouTube URL", isRequired: true)
+            .Build(),
+        new SlashCommandBuilder()
+            .WithName("youtube")
+            .WithDescription("Search YouTube or play a YouTube URL")
+            .AddOption("query", ApplicationCommandOptionType.String, "Search terms or YouTube URL", isRequired: true)
             .Build(),
         new SlashCommandBuilder()
             .WithName("playlist")

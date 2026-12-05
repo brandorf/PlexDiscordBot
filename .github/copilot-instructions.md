@@ -4,7 +4,7 @@ Project memory for AI assistants. Keep this current when architecture or hard-wo
 
 ## What this is
 
-A .NET 8 Discord music bot that streams from a Plex music library. It does not download from YouTube and does not need direct filesystem access to the media; it plays Plex stream URLs through FFmpeg into a Discord voice channel.
+A .NET 8 Discord music bot that streams from a Plex music library. It also plays YouTube links/searches by resolving them with yt-dlp (`YtDlpClient`, `/youtube`, `/play <url>`) at play time. It does not download media and does not need direct filesystem access; it plays stream URLs through FFmpeg into a Discord voice channel. Tracks with `PlexTrack.SourceUrl` set are YouTube tracks whose `StreamUrl` is resolved just before FFmpeg starts.
 
 Application: `PlexDiscordBot/PlexDiscordBot.csproj`; regression tests: `PlexDiscordBot.Tests/PlexDiscordBot.Tests.csproj` (xUnit/Moq, no live credentials). Solution: `PlexDiscordBot.sln`. Deployed as a Docker container (content root `/app`).
 

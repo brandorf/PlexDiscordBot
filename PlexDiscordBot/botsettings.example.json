@@ -8,6 +8,7 @@ docker compose up --build -d{
   "PlexMusicSectionId": null,
   "CommandPrefix": "?",
   "FfmpegPath": "ffmpeg",
+  "YtDlpPath": "yt-dlp",
   "IdleDisconnectSeconds": 300,
   "VolumePercent": 50,
   "AudioNormalization": "Off"

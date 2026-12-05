@@ -9,7 +9,10 @@ using Microsoft.Extensions.Options;
 
 namespace PlexDiscordBot;
 
-internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<PlaybackManager> logger)
+internal sealed class PlaybackManager(
+    IOptions<BotOptions> options,
+    ILogger<PlaybackManager> logger,
+    YtDlpClient? ytDlp = null)
     : IAsyncDisposable
 {
     private readonly Dictionary<ulong, PlayerSlot> _players = new();
@@ -60,7 +63,8 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                     options.Value.VolumePercent,
                     options.Value.AudioNormalization,
                     IdleTimeout,
-                    logger));
+                    logger,
+                    ytDlp));
                 _players.Add(guildId, slot);
             }
 
@@ -207,6 +211,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
         private readonly string _audioNormalization;
         private readonly TimeSpan? _idleTimeout;
         private readonly ILogger _logger;
+        private readonly YtDlpClient? _ytDlp;
         private readonly ConcurrentQueue<QueuedTrack> _queue = new();
         private readonly SemaphoreSlim _queueSignal = new(0);
         private readonly AsyncPauseGate _pauseGate = new();
@@ -225,8 +230,10 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
             int volumePercent,
             string audioNormalization,
             TimeSpan? idleTimeout,
-            ILogger logger)
+            ILogger logger,
+            YtDlpClient? ytDlp)
         {
+            _ytDlp = ytDlp;
             _ffmpegPath = ffmpegPath;
             _volumePercent = volumePercent;
             _audioNormalization = audioNormalization;
@@ -387,7 +394,7 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
                         _logger.LogError(exception, "Playback failed for {Artist} - {Title}", item.Track.Artist, item.Track.Title);
                         await TrySendMessageAsync(
                             item.TextChannel,
-                            $"Playback failed for **{item.Track.Title}**. Check the bot logs and Plex/FFmpeg connectivity.");
+                            $"Playback failed for **{item.Track.Title}**. Check the bot logs and Plex/yt-dlp/FFmpeg connectivity.");
                     }
                     finally
                     {
@@ -521,6 +528,13 @@ internal sealed class PlaybackManager(IOptions<BotOptions> options, ILogger<Play
 
         private async Task PlayTrackAsync(PlexTrack track, IVoiceChannel voiceChannel, CancellationToken cancellationToken)
         {
+            if (track.SourceUrl is { } sourceUrl)
+            {
+                // YouTube stream URLs expire, so resolve right before playback.
+                var resolver = _ytDlp ?? throw new InvalidOperationException("yt-dlp is not configured.");
+                track = track with { StreamUrl = await resolver.ResolveStreamUrlAsync(sourceUrl, cancellationToken) };
+            }
+
             using var ffmpeg = new Process
             {
                 StartInfo = new ProcessStartInfo

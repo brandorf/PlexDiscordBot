@@ -437,4 +437,5 @@ internal sealed record PlexTrack(
     string Artist,
     string Album,
     TimeSpan? Duration,
-    string StreamUrl);
+    string StreamUrl,
+    string? SourceUrl = null);
