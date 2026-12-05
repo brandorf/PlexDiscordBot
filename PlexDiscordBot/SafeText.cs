@@ -23,7 +23,7 @@ internal static partial class SafeText
 
     public static string RedactStreamCredentials(string value, string streamUrl)
     {
-        value = value.Replace(streamUrl, "[Plex stream]", StringComparison.Ordinal);
+        value = value.Replace(streamUrl, "[stream]", StringComparison.Ordinal);
         foreach (Match match in TokenParameter().Matches(streamUrl))
         {
             var token = match.Groups[1].Value;

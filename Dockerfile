@@ -20,7 +20,7 @@ RUN set -eux; \
 # yt-dlp resolves YouTube URLs/searches to audio stream URLs. The standalone
 # binary bundles its own Python runtime; pin the release for reproducible builds.
 FROM debian:bookworm-slim AS ytdlp
-ARG YTDLP_VERSION=2025.11.12
+ARG YTDLP_VERSION=2026.11.23
 ARG TARGETARCH
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
